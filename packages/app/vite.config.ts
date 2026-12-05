@@ -8,9 +8,9 @@ import { appSplashPlugin } from '@eclipse-docks/core/vite-plugin-app-splash';
 import { resolveDepVersionsPlugin } from '@eclipse-docks/core/vite-plugin-resolve-deps';
 import { localAliasesPlugin } from '@eclipse-docks/core/vite-plugin-local-aliases';
 import {
-  actrCheerpXImagePlugin,
-  defaultActrCheerpXDistDir,
-} from '../extension-actr/src/vite-plugin-actr-cheerpx';
+  actrUnkernelImagePlugin,
+  defaultActrImageDir,
+} from '../extension-actr/src/vite-plugin-actr-image';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const basePath = process.env.VITE_BASE_PATH || '/';
@@ -48,7 +48,7 @@ export default defineConfig({
     }),
     mkcert(),
     crossOriginIsolation(),
-    actrCheerpXImagePlugin(defaultActrCheerpXDistDir(__dirname)),
+    actrUnkernelImagePlugin(defaultActrImageDir(__dirname)),
     createDocksPwaPlugin({
       basePath,
       appName: 'neuro!space',

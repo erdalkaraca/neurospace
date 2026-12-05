@@ -11,10 +11,11 @@
   },
   "dependencies": {
     "@eclipse-docks/core": "*",
-    "@eclipse-docks/extension-python-runtime": "*",
     "@eclipse-docks/extension-catalog": "*",
     "@eclipse-docks/extension-monaco-editor": "*",
-    "@eclipse-docks/extension-terminal": "*"
+    "@eclipse-docks/extension-python-runtime": "*",
+    "@eclipse-docks/extension-terminal": "*",
+    "@eclipse-docks/extension-unkernel": "^0.8.23"
   },
   "devDependencies": {
     "typescript": "^6.0.0",
@@ -28,6 +29,6 @@
   "scripts": {
     "fetch-content": "node scripts/fetch-actr-content.mjs",
     "build": "vite build",
-    "cheerpx:build-image": "bash cheerpx/build-ext2.sh"
+    "unkernel:build-image": "bash unkernel/build-image.sh"
   }
 }

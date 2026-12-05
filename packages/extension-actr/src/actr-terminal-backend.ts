@@ -5,7 +5,7 @@ import {
   type TerminalCreationOptions,
 } from '@eclipse-docks/extension-terminal/api';
 
-import { actrCheerpXService, type ActrProcess } from './actr-cheerpx-service';
+import { actrService, type ActrProcess } from './actr-unkernel-service';
 import { ACTR_BIND_ENV, registerActrBindPending } from './actr-console-registry';
 import { formatActrTextTrace } from './actr-trace-format';
 
@@ -22,7 +22,7 @@ function coerceArg(token: string): string | number {
   return token;
 }
 
-/** Parse `run 10` or `(run 10)` into command + args for mailbox evaluate. */
+/** Parse `run 10` or `(run 10)` into a dispatcher command and its arguments. */
 export function parseActrCommandLine(line: string): { command: string; args: unknown[] } | null {
   let text = line.trim();
   if (!text) return null;
@@ -88,7 +88,7 @@ export class ActrProcessBackend implements TerminalBackend {
       this.emit('Starting ACT-R runtime…\r\n');
       this.emit('Boot progress will appear here while the console loads.\r\n\r\n');
 
-      const process = await actrCheerpXService.createProcess({
+      const process = await actrService.createProcess({
         name: this.label,
         onProgress: (message) => {
           this.emit(`${toXterm(message)}\r\n`);

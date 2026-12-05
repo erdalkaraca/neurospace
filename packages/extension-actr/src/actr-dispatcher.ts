@@ -1,4 +1,4 @@
-import type { ActrProcess } from './actr-cheerpx-service';
+import type { ActrProcess } from './actr-process';
 
 export const ACTR_REQUEST = 'actrRequest';
 export const ACTR_RESPONSE = 'actrResponse';

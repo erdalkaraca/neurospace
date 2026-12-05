@@ -2,7 +2,7 @@
 const TRACE_EVENT_START = /(?<![\n\r])(?=\d+\.\d{3}\s)/g;
 
 /**
- * Normalize CheerpX console capture into ACT-R Text Trace lines (one event per row,
+ * Normalize console capture into ACT-R Text Trace lines (one event per row,
  * each starting with the simulation timestamp).
  */
 export function formatActrTextTrace(raw: string): string {
@@ -16,7 +16,7 @@ export function formatActrTextTrace(raw: string): string {
 /**
  * PRODUCTION-SELECTED / BUFFER-READ-ACTION only appear at :trace-detail high.
  * Append or rewrite an sgp form so step sessions always get those events in the
- * text trace (mailbox JSON evaluate cannot pass Lisp keywords reliably).
+ * text trace. The dispatcher call cannot pass Lisp keywords.
  */
 export function withDebugTraceDetail(source: string): string {
   const trimmed = source.trimEnd();

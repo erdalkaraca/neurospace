@@ -14,7 +14,7 @@ jobs:
   release:
     permissions:
       contents: write
-      actions: write # BuildKit gha cache for ACT-R CheerpX Docker layers
+      actions: write
     uses: eclipse-docks/core/.github/workflows/app-release.yml@main
     with:
       base_path: /neurospace/

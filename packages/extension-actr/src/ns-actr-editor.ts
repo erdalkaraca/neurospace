@@ -21,7 +21,7 @@ import type { DocksMonacoWidget } from '@eclipse-docks/extension-monaco-editor/w
 
 import { detachActrTerminal } from './actr-console-registry';
 import { openActrConsole } from './actr-console';
-import type { ActrProcess } from './actr-cheerpx-service';
+import type { ActrProcess } from './actr-process';
 import {
   DEBUG_HALT_EVENTS,
   DEFAULT_HALT_EVENTS,
@@ -268,13 +268,8 @@ export class NsActrEditor extends DocksPart {
       const { terminal, process } = await this.ensureConsole();
       terminal.clear?.();
 
-      const result = await process.loadAndRun(source, {
-        seconds: 10,
-      });
-
-      if (result.version) {
-        this.actrVersion = result.version;
-      }
+      const version = await process.loadAndRun(source, { seconds: 10 });
+      if (version) this.actrVersion = version;
 
       terminal.show(true);
     } catch (err) {

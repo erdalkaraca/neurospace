@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { mailboxResult } from './mailbox-client.ts';
+import { rpcResult } from './actr-process.ts';
 import {
   ACTR_REQUEST,
   ACTR_RESPONSE,
@@ -13,14 +13,14 @@ import {
   type ActrRequestMessage,
 } from './actr-dispatcher.ts';
 
-test('mailboxResult returns the result list', () => {
-  assert.deepEqual(mailboxResult({ result: [1.5, 4], error: null, id: 1 }), [1.5, 4]);
-  assert.deepEqual(mailboxResult({ result: null, error: null, id: 1 }), []);
+test('rpcResult returns the result list', () => {
+  assert.deepEqual(rpcResult({ result: [1.5, 4], error: null, id: 1 }), [1.5, 4]);
+  assert.deepEqual(rpcResult({ result: null, error: null, id: 1 }), []);
 });
 
-test('mailboxResult throws the remote error message', () => {
+test('rpcResult throws the remote error message', () => {
   assert.throws(
-    () => mailboxResult({ result: null, error: { message: 'unsupported method "add"' }, id: 2 }),
+    () => rpcResult({ result: null, error: { message: 'unsupported method "add"' }, id: 2 }),
     /unsupported method/,
   );
 });

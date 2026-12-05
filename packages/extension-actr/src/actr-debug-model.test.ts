@@ -3,14 +3,12 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import {
-  findLastHaltDetailsInConsole,
   findProductionHighlightRange,
   findProductionRange,
   highlightSideForView,
   hoverText,
   parseDebugSnapshot,
   reduceDebugView,
-  shouldHaltOnSnapshot,
   type DebugView,
   type StepBuffers,
 } from './actr-debug-model.ts';
@@ -37,7 +35,7 @@ function selected(name: string, buffers: StepBuffers = goalBuffers): DebugView {
   );
 }
 
-test('parseDebugSnapshot reads a string-only mailbox payload', () => {
+test('parseDebugSnapshot reads a string-only stepper payload', () => {
   const snap = parseDebugSnapshot({
     time: 0.05,
     module: 'procedural',
@@ -48,43 +46,6 @@ test('parseDebugSnapshot reads a string-only mailbox payload', () => {
   assert.equal(snap.done, false);
   assert.equal(snap.buffers.goal?.arg1, 'five');
   assert.equal(snap.buffers.retrieval, null);
-});
-
-test('shouldHaltOnSnapshot matches selected event heads', () => {
-  const selected = {
-    time: 0,
-    module: 'procedural',
-    details: 'PRODUCTION-SELECTED START',
-    done: false,
-    buffers: {},
-  };
-  const conflict = {
-    time: 0,
-    module: 'procedural',
-    details: 'CONFLICT-RESOLUTION',
-    done: false,
-    buffers: {},
-  };
-  assert.equal(shouldHaltOnSnapshot(selected, new Set(['PRODUCTION-SELECTED'])), true);
-  assert.equal(shouldHaltOnSnapshot(conflict, new Set(['PRODUCTION-SELECTED'])), false);
-  assert.equal(shouldHaltOnSnapshot(conflict, new Set()), true);
-  assert.equal(
-    shouldHaltOnSnapshot(conflict, new Set(['PRODUCTION-SELECTED', 'CONFLICT-RESOLUTION'])),
-    true,
-  );
-});
-
-test('findLastHaltDetailsInConsole recovers PRODUCTION-SELECTED from a console chunk', () => {
-  const chunk = [
-    '0.000   PROCEDURAL             CONFLICT-RESOLUTION',
-    '0.000   PROCEDURAL             PRODUCTION-SELECTED START',
-    '0.000   ------                 Stopped because event limit reached',
-  ].join('\n');
-  assert.equal(
-    findLastHaltDetailsInConsole(chunk, new Set(['PRODUCTION-SELECTED'])),
-    'PRODUCTION-SELECTED START',
-  );
-  assert.equal(findLastHaltDetailsInConsole(chunk, new Set(['MODULE-REQUEST'])), null);
 });
 
 test('production selected sets lhs highlight side', () => {

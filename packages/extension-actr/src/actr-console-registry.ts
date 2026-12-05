@@ -1,4 +1,4 @@
-import type { ActrProcess, ActrProcessId } from './actr-cheerpx-service';
+import type { ActrProcess, ActrProcessId } from './actr-process';
 
 const byBindId = new Map<string, ActrProcess>();
 const pendingByBindId = new Map<string, Promise<ActrProcess>>();

@@ -1,0 +1,5 @@
+#!/bin/sh
+# pid 1 for a custom unkernel distro. kwbox and /usr/lib/kw come from the kernel base.
+/usr/lib/kw/rc
+/usr/lib/kw/net
+exec /usr/bin/kwbox tty serve

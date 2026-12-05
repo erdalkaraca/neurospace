@@ -161,54 +161,6 @@ export const DEFAULT_HALT_EVENTS: ReadonlySet<DebugHaltEventId> = new Set([
   'PRODUCTION-SELECTED',
 ]);
 
-export function eventDetailHead(snap: StepSnapshot): string | null {
-  const details = (snap.details ?? '').trim();
-  if (!details) return null;
-  return details.split(/\s+/)[0]?.toUpperCase() ?? null;
-}
-
-/** True when Step should stop on this snapshot given the selected halt event types. */
-export function shouldHaltOnSnapshot(
-  snap: StepSnapshot,
-  haltOn: ReadonlySet<string>,
-): boolean {
-  if (haltOn.size === 0) return true;
-  const head = eventDetailHead(snap);
-  return head != null && haltOn.has(head);
-}
-
-/**
- * Parse ACT-R text-trace lines from a console chunk and return the last event
- * whose detail head is in `haltOn`. Used when the mailbox snapshot lags the file.
- */
-export function findLastHaltDetailsInConsole(
-  consoleChunk: string,
-  haltOn: ReadonlySet<string>,
-): string | null {
-  if (!consoleChunk || haltOn.size === 0) return null;
-  let found: string | null = null;
-  for (const line of consoleChunk.split(/\r?\n/)) {
-    const details = parseTraceLineDetails(line);
-    if (!details) continue;
-    const head = details.split(/\s+/)[0]?.toUpperCase();
-    if (head && haltOn.has(head)) found = details;
-  }
-  return found;
-}
-
-/** Extract the details column from a text-trace line, or null if not an event. */
-export function parseTraceLineDetails(line: string): string | null {
-  const trimmed = line.trim();
-  if (!trimmed || !/^-?\d+(?:\.\d+)?/.test(trimmed)) return null;
-  if (/Stopped because/i.test(trimmed)) return null;
-  const match = trimmed.match(/^-?\d+(?:\.\d+)?\s+(\S+)\s+(.*)$/);
-  if (!match) return null;
-  const module = match[1] ?? '';
-  if (/^-+$/.test(module)) return null;
-  const details = (match[2] ?? '').trim();
-  return details || null;
-}
-
 export function reduceDebugView(
   prev: DebugView | null,
   snap: StepSnapshot,

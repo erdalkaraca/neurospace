@@ -5,7 +5,7 @@ import type { Terminal } from '@eclipse-docks/extension-terminal/api';
 import actrSource from './actr.py?raw';
 import { actrProcessAlive, openActrConsole, readTutorialModel } from './actr-console';
 import { isProcessEvents, waitForHumanKeys } from './exp-window';
-import type { ActrProcess } from './actr-cheerpx-service';
+import type { ActrProcess } from './actr-process';
 import {
   ACTR_RESPONSE,
   actrWorkerBridgeSource,

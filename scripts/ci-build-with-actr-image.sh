@@ -1,10 +1,19 @@
 #!/usr/bin/env bash
-# Release CI: build ACT-R CheerpX chunks, then the Neurospace app (copies chunks into dist).
+# Release CI: build the ACT-R unkernel disk, then the app (copies it into dist).
 set -euo pipefail
 
 sudo apt-get update
-sudo apt-get install -y e2fsprogs
+sudo apt-get install -y \
+  qemu-user-static \
+  build-essential \
+  autoconf \
+  automake \
+  libtool \
+  pkg-config \
+  libzstd-dev \
+  uuid-dev \
+  liblz4-dev \
+  zlib1g-dev
 
-export ACTR_DOCKER_GHA_CACHE=1
-npm run cheerpx:build-image -w @kispace-io/extension-actr
+npm run unkernel:build-image -w @kispace-io/extension-actr
 npm run build

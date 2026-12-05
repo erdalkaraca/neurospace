@@ -1,7 +1,7 @@
 import { File, workspaceService } from '@eclipse-docks/core';
 import { terminalService, type Terminal } from '@eclipse-docks/extension-terminal/api';
 
-import { actrCheerpXService, type ActrProcess } from './actr-cheerpx-service';
+import { actrService, type ActrProcess } from './actr-unkernel-service';
 import { ACTR_BIND_ENV, attachActrTerminal, waitActrBind } from './actr-console-registry';
 import { actrWorkspacePath } from './actr-dispatcher';
 import { ACTR_TERMINAL_PROFILE_ID } from './actr-terminal-backend';
@@ -28,7 +28,7 @@ export async function openActrConsole(
 }
 
 export function actrProcessAlive(process: ActrProcess): boolean {
-  return actrCheerpXService.getProcess(process.id) === process;
+  return actrService.getProcess(process.id) === process;
 }
 
 export async function readTutorialModel(logicalPath: string): Promise<string> {
