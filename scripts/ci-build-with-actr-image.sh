@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Release CI: build the ACT-R unkernel disk, then the app (copies it into dist).
+# Release CI: build the ACT-R and Nengo unkernel disks, then the app (copies them into dist).
 set -euo pipefail
 
 sudo apt-get update
@@ -16,4 +16,5 @@ sudo apt-get install -y \
   zlib1g-dev
 
 npm run unkernel:build-image -w @kispace-io/extension-actr
+npm run unkernel:build-image -w @kispace-io/extension-nengov2
 npm run build

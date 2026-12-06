@@ -1,0 +1,29 @@
+{
+  "name": "@kispace-io/extension-nengov2",
+  "version": "0.0.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@eclipse-docks/core": "*",
+    "@eclipse-docks/extension-unkernel": "^0.8.23"
+  },
+  "devDependencies": {
+    "typescript": "^6.0.0",
+    "vite": "^8.0.0",
+    "vite-plugin-dts": "^4.5.4"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prebuild": "npm run unkernel:build-image",
+    "build": "vite build",
+    "unkernel:build-image": "bash unkernel/build-image.sh"
+  }
+}

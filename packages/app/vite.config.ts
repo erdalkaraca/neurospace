@@ -11,6 +11,10 @@ import {
   actrUnkernelImagePlugin,
   defaultActrImageDir,
 } from '../extension-actr/src/vite-plugin-actr-image';
+import {
+  nengoUnkernelImagePlugin,
+  defaultNengoImageDir,
+} from '../extension-nengov2/src/vite-plugin-nengo-image';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const basePath = process.env.VITE_BASE_PATH || '/';
@@ -49,6 +53,7 @@ export default defineConfig({
     mkcert(),
     crossOriginIsolation(),
     actrUnkernelImagePlugin(defaultActrImageDir(__dirname)),
+    nengoUnkernelImagePlugin(defaultNengoImageDir(__dirname)),
     createDocksPwaPlugin({
       basePath,
       appName: 'neuro!space',

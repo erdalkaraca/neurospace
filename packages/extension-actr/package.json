@@ -28,6 +28,7 @@
   ],
   "scripts": {
     "fetch-content": "node scripts/fetch-actr-content.mjs",
+    "prebuild": "npm run unkernel:build-image",
     "build": "vite build",
     "unkernel:build-image": "bash unkernel/build-image.sh"
   }
