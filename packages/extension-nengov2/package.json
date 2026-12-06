@@ -22,7 +22,6 @@
     "dist"
   ],
   "scripts": {
-    "prebuild": "npm run unkernel:build-image",
     "build": "vite build",
     "unkernel:build-image": "bash unkernel/build-image.sh"
   }
