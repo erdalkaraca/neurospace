@@ -23,9 +23,9 @@ if [[ ! -x "$proot" ]]; then
   chmod +x "$proot"
 fi
 
-fsck="$(command -v fsck.erofs)"
-mkfs="$(command -v mkfs.erofs)"
-if ! "$fsck" -V 2>&1 | grep -q zstd; then
+fsck="$(command -v fsck.erofs || true)"
+mkfs="$(command -v mkfs.erofs || true)"
+if [[ ! -x "$fsck" || ! -x "$mkfs" ]] || ! "$fsck" -V 2>&1 | grep -q zstd; then
   if [[ ! -x "$build/erofs-utils/fsck/fsck.erofs" ]]; then
     rm -rf "$build/erofs-utils"
     git clone --depth 1 https://github.com/erofs/erofs-utils.git "$build/erofs-utils"
