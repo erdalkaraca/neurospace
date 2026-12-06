@@ -3,8 +3,14 @@
 set -euo pipefail
 
 sudo apt-get update
+# Ubuntu 26.04 makes qemu-user-static a virtual package and ships the static
+# emulator as qemu-user, named /usr/bin/qemu-aarch64.
+qemu_pkg=qemu-user-static
+if ! apt-cache show qemu-user-static 2>/dev/null | grep -q '^Package: qemu-user-static$'; then
+  qemu_pkg=qemu-user
+fi
 sudo apt-get install -y \
-  qemu-user-static \
+  "$qemu_pkg" \
   build-essential \
   autoconf \
   automake \

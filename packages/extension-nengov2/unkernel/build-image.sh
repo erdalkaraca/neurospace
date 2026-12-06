@@ -7,7 +7,9 @@ cd "$(dirname "$0")"
 for cmd in curl sudo python3 tar; do
   command -v "$cmd" >/dev/null || { echo "missing $cmd" >&2; exit 1; }
 done
-[[ -x /usr/bin/qemu-aarch64-static ]] || { echo "missing /usr/bin/qemu-aarch64-static" >&2; exit 1; }
+qemu=/usr/bin/qemu-aarch64-static
+[[ -x "$qemu" ]] || qemu=/usr/bin/qemu-aarch64
+[[ -x "$qemu" ]] || { echo "missing /usr/bin/qemu-aarch64-static" >&2; exit 1; }
 
 repo="$(cd ../../.. && pwd)"
 ver="$(node -p "require('${repo}/node_modules/unkernel/package.json').version")"
@@ -42,7 +44,7 @@ sudo rm -rf "$root"
 sudo "$fsck" --extract="$root" --preserve "$build/debian.erofs"
 
 guest() {
-  sudo -E PROOT_NO_SECCOMP=1 "$proot" -q /usr/bin/qemu-aarch64-static -S "$root" "$@"
+  sudo -E PROOT_NO_SECCOMP=1 "$proot" -q "$qemu" -S "$root" "$@"
 }
 
 guest /usr/bin/env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update
