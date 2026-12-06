@@ -1,1062 +1,0 @@
- prevention package.\n";
-}
-
-my $aliased_regex = '^(' . join('|', @aliased_dirs) . ')/';
-
-#
-# Get a list of all paths (including diversion) under the aliased dirs.
-#
-
-my @search_args;
-my %aliased_pathnames;
-foreach my $dir (@aliased_dirs) {
-    push @search_args, "$dir/*";
-}
-
-# We also need to track /usr/lib/modules to then be able to compute its
-# complement when looking for untracked kernel module files under aliased
-# dirs.
-my %usr_mod_pathnames;
-push @search_args, '/usr/lib/modules/*';
-
-open my $fh_paths, '-|', 'dpkg-query', '--search', @search_args
-    or fatal("cannot execute dpkg-query --search: $!");
-while (<$fh_paths>) {
-    if (m/^diversion by [^ ]+ from: .*$/) {
-        # Ignore.
-    } elsif (m/^diversion by [^ ]+ to: (.*)$/) {
-        if (-e $1) {
-            add_pathname($1, 'diverted pathname');
-        }
-    } elsif (m/^.*: (.*)$/) {
-        add_pathname($1, 'pathname');
-    }
-}
-close $fh_paths;
-
-#
-# Get a list of all update-alternatives under the aliased dirs.
-#
-
-my @selections = qx(update-alternatives --get-selections);
-foreach my $selection (@selections) {
-    my $name = (split(' ', $selection))[0];
-    my $slaves = 0;
-
-    open my $fh_alts, '-|', 'update-alternatives', '--query', $name
-        or fatal("cannot execute update-alternatives --query: $!");
-    while (<$fh_alts>) {
-        if (m/^\s*$/) {
-            last;
-        } elsif (m/^Link: (.*)$/) {
-            add_pathname($1, 'alternative link');
-        } elsif (m/^Slaves:\s*$/) {
-            $slaves = 1;
-        } elsif ($slaves and m/^\s\S+\s(\S+)$/) {
-            add_pathname($1, 'alternative slave');
-        } else {
-            $slaves = 0;
-        }
-    }
-    close $fh_alts;
-}
-
-#
-# Unfortunately we need to special case untracked kernel module files,
-# as these are required for system booting. To reduce potentially moving
-# undesired non-kernel module files (such as apache, python or ruby ones),
-# we only look for sub-dirs starting with a digit, which should match for
-# both Linux and kFreeBSD modules, and also for the modprobe.conf filename.
-#
-
-find({
-    no_chdir => 1,
-    wanted => sub {
-        my $path = $_;
-
-        if (exists $aliased_pathnames{$path}) {
-            # Ignore pathname already handled.
-        } elsif (exists $usr_mod_pathnames{"/usr$path"}) {
-            # Ignore pathname owned elsewhere.
-        } elsif ($path eq '/lib/modules' or
-                 $path eq '/lib/modules/modprobe.conf' or
-                 $path =~ m{^/lib/modules/[0-9]}) {
-            add_pathname($path, 'untracked modules');
-        }
-    },
-}, '/lib/modules');
-
-
-my $sroot = '/.usrunmess';
-my @relabel;
-
-#
-# Create a shadow hierarchy under / for the new unmessed dir:
-#
-
-debug("creating shadow dir = $sroot");
-mkdir $sroot
-    or sysfatal("cannot create directory $sroot");
-foreach my $dir (@aliased_dirs) {
-    debug("creating shadow dir = $sroot$dir");
-    mkdir "$sroot$dir"
-        or sysfatal("cannot create directory $sroot$dir");
-    chmod 0755, "$sroot$dir"
-        or sysfatal("cannot chmod 0755 $sroot$dir");
-    chown 0, 0, "$sroot$dir"
-        or sysfatal("cannot chown 0 0 $sroot$dir");
-    push @relabel, "$sroot$dir";
-}
-
-#
-# Populate the split dirs with hardlinks or copies of the objects from
-# their counter-parts in /usr.
-#
-
-foreach my $pathname (sort keys %aliased_pathnames) {
-    my (@meta) = lstat $pathname
-        or sysfatal("cannot lstat object $pathname for shadow hierarchy");
-
-    if (-d _) {
-        my $mode = $meta[2];
-        my ($uid, $gid) = @meta[4, 5];
-        my ($atime, $mtime, $ctime) = @meta[8, 9, 10];
-
-        debug("creating shadow dir = $sroot$pathname");
-        mkdir "$sroot$pathname"
-            or sysfatal("cannot mkdir $sroot$pathname");
-        chmod $mode, "$sroot$pathname"
-            or sysfatal("cannot chmod $mode $sroot$pathname");
-        chown $uid, $gid, "$sroot$pathname"
-            or sysfatal("cannot chown $uid $gid $sroot$pathname");
-        utime $atime, $mtime, "$sroot$pathname"
-            or sysfatal("cannot utime $atime $mtime $sroot$pathname");
-        push @relabel, "$sroot$pathname";
-    } elsif (-f _) {
-        debug("creating shadow file = $sroot$pathname");
-        copy("/usr$pathname", "$sroot$pathname");
-    } elsif (-l _) {
-        my $target = readlink "/usr$pathname";
-
-        debug("creating shadow symlink = $sroot$pathname");
-        symlink $target, "$sroot$pathname"
-            or sysfatal("cannot symlink $target to $sroot$pathname");
-        push @relabel, "$sroot$pathname";
-    } else {
-        fatal("unhandled object type for '$pathname'");
-    }
-}
-
-#
-# Prompt at the point of no return, if the user requested it.
-#
-
-if ($opt_prompt) {
-    if (!prompt("Shadow hierarchy created at '$sroot', ready to proceed")) {
-        print "Aborting migration, shadow hierarchy left in place.\n";
-        exit 0;
-    }
-}
-
-#
-# Mark all packages as half-configured so that we can force a mass
-# reconfiguration, to trigger any code in maintainer scripts that might
-# create files.
-#
-# XXX: We do this manually by editing the status file.
-# XXX: We do this for packages that might not have maintscripts, or might
-#      not involve affected directories.
-#
-
-debug('marking all dpkg packages as half-configured');
-if (not $opt_noact) {
-    open my $fh_lock, '>', "$ADMINDIR/lock"
-        or sysfatal('cannot open dpkg database lock file');
-    my $fs = File::FcntlLock->new(l_type => F_WRLCK);
-    $fs->lock($fh_lock, F_SETLKW)
-        or sysfatal('cannot get a write lock on dpkg database');
-
-    my $file_db = "$ADMINDIR/status";
-    my $file_dbnew = $file_db . '.new';
-
-    open my $fh_dbnew, '>', $file_dbnew
-        or sysfatal('cannot open new dpkg database');
-    open my $fh_db, '<', $file_db
-        or sysfatal('cannot open dpkg database');
-    while (<$fh_db>) {
-        if (m/^Status: /) {
-            s/ installed$/ half-configured/;
-        }
-        print { $fh_dbnew } $_;
-    }
-    close $fh_db;
-    $fh_dbnew->flush() or sysfatal('cannot flush new dpkg database');
-    $fh_dbnew->sync() or sysfatal('cannot fsync new dpkg database');
-    close $fh_dbnew or sysfatal('cannot close new dpkg database');
-
-    rename $file_dbnew, $file_db
-        or sysfatal('cannot rename new dpkg database');
-}
-
-#
-# Replace things as quickly as possible:
-#
-
-foreach my $dir (@aliased_dirs) {
-    debug("making dir backup = $dir.aliased");
-    if (not $opt_noact) {
-        rename $dir, "$dir.aliased"
-            or sysfatal("cannot make backup directory $dir.aliased");
-    }
-
-    debug("renaming $sroot$dir to $dir");
-    if (not $opt_noact) {
-        rename "$sroot$dir", $dir
-            or sysfatal("cannot install fixed directory $dir");
-    }
-}
-
-mac_relabel();
-
-#
-# Cleanup backup directories.
-#
-
-foreach my $dir (@aliased_dirs) {
-    debug("removing backup = $dir.aliased");
-    if (not $opt_noact) {
-        unlink "$dir.aliased"
-            or sysfatal("cannot cleanup backup directory $dir.aliased");
-    }
-}
-
-my %deferred_dirnames;
-
-#
-# Cleanup moved objects.
-#
-
-foreach my $pathname (sort keys %aliased_pathnames) {
-    my (@meta) = lstat $pathname
-        or sysfatal("cannot lstat object $pathname for cleanup");
-
-    if (-d _) {
-        # Skip directories as this might be shared by a proper path under the
-        # aliased hierearchy. And so that we can remove them in reverse order.
-        debug("deferring merged dir cleanup = /usr$pathname");
-        $deferred_dirnames{"/usr$pathname"} = 1;
-    } else {
-        debug("cleaning up pathname = /usr$pathname");
-        next if $opt_noact;
-        unlink "/usr$pathname"
-            or sysfatal("cannot unlink object /usr$pathname");
-    }
-}
-
-#
-# Cleanup deferred directories.
-#
-
-debug("cleaning up shadow deferred dir = $sroot");
-my $arg_max = POSIX::sysconf(POSIX::_SC_ARG_MAX) // POSIX::_POSIX_ARG_MAX;
-my @batch_dirs;
-my $batch_size = 0;
-
-foreach my $dir (keys %deferred_dirnames) {
-    my $dir_size = length($dir) + 1;
-    if ($batch_size + $dir_size < $arg_max) {
-        $batch_size += length($dir) + 1;
-        push @batch_dirs, $dir;
-
-    } else {
-        next;
-    }
-    next if length $batch_size == 0;
-
-    open my $fh_dirs, '-|', 'dpkg-query', '--search', @batch_dirs
-        or fatal("cannot execute dpkg-query --search: $!");
-    while (<$fh_dirs>) {
-        if (m/^.*: (.*)$/) {
-            # If the directory is known by its aliased name, it should not be
-            # cleaned up.
-            if (exists $deferred_dirnames{$1}) {
-                delete $deferred_dirnames{$1};
-            }
-        }
-    }
-    close $fh_dirs;
-
-    @batch_dirs = ();
-    $batch_size = 0;
-}
-
-my @dirs_linger;
-
-if (not $opt_noact) {
-    foreach my $dirname (reverse sort keys %deferred_dirnames) {
-        next if rmdir $dirname;
-        warning("cannot remove shadow directory $dirname: $!");
-
-        push @dirs_linger, $dirname;
-    }
-}
-
-if (not $opt_noact) {
-    debug("cleaning up shadow root dir = $sroot");
-    rmdir $sroot
-        or warning("cannot remove shadow directory $sroot: $!");
-}
-
-#
-# Re-configure all packages, so that postinst maintscripts are executed.
-#
-
-my $policypath = '/usr/sbin/dpkg-fsys-usrunmess-policy-rc.d';
-
-debug('installing local policy-rc.d');
-if (not $opt_noact) {
-    open my $policyfh, '>', $policypath
-        or sysfatal("cannot create $policypath");
-    print { $policyfh } <<'POLICYRC';
-#!/bin/sh
-echo "$0: Denied action $2 for service $1"
-exit 101
-POLICYRC
-    close $policyfh or fatal("cannot write $policypath");
-
-    my @alt = (qw(/usr/sbin/policy-rc.d policy-rc.d), $policypath, qw(1000));
-    system(qw(update-alternatives --install), @alt) == 0
-        or fatal("cannot register $policypath");
-
-    system(qw(update-alternatives --set policy-rc.d), $policypath) == 0
-        or fatal("cannot select alternative $policypath");
-}
-
-debug('reconfiguring all packages');
-if (not $opt_noact) {
-    local $ENV{DEBIAN_FRONTEND} = 'noninteractive';
-    system(qw(dpkg --configure --pending)) == 0
-        or fatal("cannot reconfigure packages: $!");
-}
-
-debug('removing local policy-rc.d');
-if (not $opt_noact) {
-    system(qw(update-alternatives --remove policy-rc.d), $policypath) == 0
-        or fatal("cannot unregister $policypath: $!");
-
-    unlink $policypath
-        or warning("cannot remove $policypath");
-
-    # Restore the selections we saved initially.
-    open my $altfh, '|-', qw(update-alternatives --set-selections)
-        or fatal('cannot restore alternatives state');
-    print { $altfh } $_ foreach @selections;
-    close $altfh or fatal('cannot restore alternatives state');
-}
-
-print "\n";
-
-if (@dirs_linger) {
-    warning('lingering directories that could not be removed:');
-    foreach my $dir (@dirs_linger) {
-        warning("  $dir");
-    }
-}
-
-print "Done, hierarchy unmessed, congrats!\n";
-print "Rebooting now is very strongly advised.\n";
-
-print "(Note: you might need to run 'hash -r' in your shell.)\n";
-
-1;
-
-##
-## Functions
-##
-
-sub debug
-{
-    my $msg = shift;
-
-    print { *STDERR } "D: $msg\n";
-}
-
-sub warning
-{
-    my $msg = shift;
-
-    warn "warning: $msg\n";
-}
-
-sub fatal
-{
-    my $msg = shift;
-
-    die "error: $msg\n";
-}
-
-sub sysfatal
-{
-    my $msg = shift;
-
-    fatal("$msg: $!");
-}
-
-sub copy
-{
-    my ($src, $dst) = @_;
-
-    # Try to hardlink first.
-    return if link $src, $dst;
-
-    # If we are on different filesystems, try a copy.
-    if ($! == POSIX::EXDEV) {
-        # XXX: This will not preserve hardlinks, these would get restored
-        # after the next package upgrade.
-        system('cp', '-a', $src, $dst) == 0
-            or fatal("cannot copy file $src to $dst: $?");
-    } else {
-        sysfatal("cannot link file $src to $dst");
-    }
-}
-
-sub mac_relabel
-{
-    my $has_cmd = 0;
-    foreach my $path (split /:/, $ENV{PATH}) {
-        if (-x "$path/restorecon") {
-            $has_cmd = 1;
-            last;
-        }
-    }
-    return unless $has_cmd;
-
-    foreach my $pathname (@relabel) {
-        system('restorecon', $pathname) == 0
-            or fatal("cannot restore MAC context for $pathname: $?");
-    }
-}
-
-sub add_pathname
-{
-    my ($pathname, $origin) = @_;
-
-    if ($pathname =~ m{^/usr/lib/modules/}) {
-        debug("tracking $origin = $pathname");
-        $usr_mod_pathnames{$pathname} = 1;
-    } elsif ($pathname =~ m/$aliased_regex/) {
-        debug("adding $origin = $pathname");
-        $aliased_pathnames{$pathname} = 1;
-    }
-}
-
-sub prompt
-{
-    my $query = shift;
-
-    print "$query (y/N)? ";
-    my $reply = <STDIN>;
-    chomp $reply;
-
-    return 0 if $reply ne 'y' and $reply ne 'yes';
-    return 1;
-}
-
-sub version()
-{
-    printf "Debian %s version %s.\n", $PROGNAME, $PROGVERSION;
-}
-
-sub usage
-{
-    printf
-'Usage: %s [<option>...]'
-    . "\n\n" .
-'Options:
-  -p, --prompt         prompt before the point of no return.
-      --prevention     enable regression prevention package installation.
-      --no-prevention  disable regression prevention package installation.
-  -n, --no-act         just check and create the new structure, no switch.
-      --dry-run        ditto.
-  -?, --help           show this help message.
-      --version        show the version.'
-    . "\n", $PROGNAME;
-}
-
-sub usageerr
-{
-    my $msg = shift;
-
-    state $printforhelp = 'Use --help for program usage information.';
-
-    $msg = sprintf $msg, @_ if @_;
-    warn "$PROGNAME: error: $msg\n";
-    warn "$printforhelp\n";
-    exit 2;
-}
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       #!/usr/bin/perl -w
-# This file was preprocessed, do not edit!
-
-
-
-BEGIN {
-	eval qq{
-		use strict;
-		use File::Path qw(make_path remove_tree);
-		use FileHandle;
-		use Debconf::Log qw(:all);
-		use Debconf::Db;
-		use Debconf::Template;
-		use Debconf::Config;
-		use Debconf::AutoSelect qw(:all);
-		use Debconf::Gettext;
-		use Debconf::Path;
-	};
-	if ($@) {
-		print STDERR "debconf: Perl may be unconfigured ($@) -- aborting\n";
-		exit 0;
-	}
-}
-
-if (exists $ENV{DEBCONF_USE_CDEBCONF} and $ENV{DEBCONF_USE_CDEBCONF} ne '') {
-    exec "/usr/lib/cdebconf/dpkg-preconfigure", @ARGV;
-}
-
-Debconf::Db->load;
-
-my $apt=0;
-Debconf::Config->getopt(
-qq{Usage: dpkg-preconfigure [options] [debs]
-       --apt			Apt mode.},
-	"apt"			=> \$apt,
-);
-
-$|=1;
-
-my @debs=@ARGV;
-@ARGV=();
-
-my $have_tty=1;
-
-if ($apt) {
-	while (<>) {
-		chomp;
-		push @debs, $_ if length $_;
-	}
-	
-	exit unless @debs;
-	
-	$have_tty=0 unless open (STDIN, "/dev/tty");
-}
-elsif (! @debs) {
-	print STDERR sprintf("dpkg-preconfigure: ".gettext("must specify some debs to preconfigure")), "\n";
-	exit(1);
-}
-
-if (! Debconf::Path::find("apt-extracttemplates")) {
-	warn gettext("delaying package configuration, since apt-utils is not installed");
-	exit;
-}
-
-my $frontend=make_frontend();
-
-if (! $have_tty && $frontend->need_tty) {
-	print STDERR sprintf("dpkg-preconfigure: ".gettext("unable to re-open stdin: %s"), $!)."\n";
-	exit 0;
-}
-
-my $tempdir='/var/cache/debconf/tmp.ci';
-remove_tree($tempdir, { safe => 1, keep_root => 1 });
-make_path($tempdir);
-
-my ($package, $version, $template, $config);
-unless (open(INFO, "-|")) {
-	my $command_max=20000; # LINUX SPECIFIC!!
-	my $static_len=length("apt-extracttemplates");
-	my $len=$static_len;
-	my @collect;
-	my $progress=0;
-	my $show_progress=($apt && @debs > 30 && -t STDERR);
-	if ($show_progress) {
-		STDERR->autoflush(1);
-	}
-	foreach my $deb (@debs) {
-		$len += length($deb) + 1;
-		if ($len < $command_max && @collect < 30) {
-			push @collect, $deb;
-		}
-		else {
-			if (system("apt-extracttemplates", "--tempdir", $tempdir, @collect) != 0) {
-				print STDERR sprintf("debconf: ".gettext("apt-extracttemplates failed: %s")."\n",$!);
-			}
-			if ($show_progress) {
-				$progress += @collect;
-				printf STDERR "\r".gettext("Extracting templates from packages: %d%%"), $progress * 100 / @debs;
-			}
-				
-			@collect=($deb);
-			$len=$static_len + length($deb) + 1;
-		}
-	}
-	if (system("apt-extracttemplates", "--tempdir", $tempdir, @collect) != 0) {
-		print STDERR sprintf("debconf: ".gettext("apt-extracttemplates failed: %s")."\n",$!);
-	}
-	if ($show_progress) {
-		$progress += @collect;
-		printf STDERR "\r".gettext("Extracting templates from packages: %d%%")."\n", $progress * 100 / @debs;
-	}
-	exit;
-}
-my @buffer=<INFO>;
-if ($apt && @buffer) {
-	print gettext("Preconfiguring packages ...\n");
-}
-foreach my $line (@buffer) {
-	($package, $version, $template, $config)=split /\s/, $line;
-	
-	if (defined $template && length $template) {
-		eval q{
-			Debconf::Template->load($template, $package)
-		};
-		unlink $template;
-		if ($@) {
-			print STDERR "$package ".sprintf(gettext("template parse error: %s"), $@)."\n";
-			unlink $config;
-			next;
-		}
-	}
-}
-
-foreach my $line (@buffer) {
-	($package, $version, $template, $config)=split /\s/, $line;
-
-	if (defined $config && length $config && -e $config) {
-		debug user => sprintf("preconfiguring %s (%s)",$package,$version);
-		chmod(0755, $config) or
-			die sprintf(gettext("debconf: can't chmod: %s"), $!);
-		$frontend->default_title($package);
-		$frontend->info(undef);
-		my $confmodule=make_confmodule($config, 'configure', $version);
-		$confmodule->owner($package);
-		1 while ($confmodule->communicate);
-		if ($confmodule->exitcode > 0) {
-			print STDERR sprintf(
-				gettext("%s failed to preconfigure, with exit status %s"),
-				$package, $confmodule->exitcode)."\n";
-		}
-		unlink $config;
-	}
-}
-
-$frontend->shutdown;
-
-Debconf::Db->save;
-
-remove_tree($tempdir, { safe => 1, keep_root => 1 });
-
-
-                                                                                                                                                                           #!/usr/bin/perl -w
-# This file was preprocessed, do not edit!
-
-
-
-if (exists $ENV{DEBCONF_USE_CDEBCONF} and $ENV{DEBCONF_USE_CDEBCONF} ne '') {
-    exec "/usr/lib/cdebconf/dpkg-reconfigure", @ARGV;
-}
-
-use strict;
-use Cwd;
-use Debconf::Db;
-use Debconf::Gettext;
-use Debconf::Template;
-use Debconf::Config;
-use Debconf::AutoSelect qw(:all);
-use Debconf::Log qw(:all);
-
-Debconf::Config->priority('low');
-
-my $unseen_only=0;
-my $force=0;
-my $default_priority=0;
-my $reload=1;
-Debconf::Config->getopt(
-gettext(qq{Usage: dpkg-reconfigure [options] packages
-  -u,  --unseen-only		Show only not yet seen questions.
-       --default-priority	Use default priority instead of low.
-       --force			Force reconfiguration of broken packages.
-       --no-reload		Do not reload templates. (Use with caution.)}),
-	"unseen-only|u"		=> \$unseen_only,
-	"default-priority"	=> \$default_priority,
-	"force"			=> \$force,
-	"reload!"		=> \$reload,
-);
-
-if ($> != 0) {
-	print STDERR sprintf(gettext("%s must be run as root"), $0)."\n";
-	exit 1;
-}
-
-Debconf::Db->load;
-
-if ($default_priority) {
-	Debconf::Config->priority(Debconf::Question->get('debconf/priority')->value);
-}
-
-if (lc Debconf::Config->frontend eq 'noninteractive' &&
-    ! Debconf::Config->frontend_forced) {
-	Debconf::Config->frontend('dialog');
-}
-
-my $frontend=make_frontend();
-
-unless ($unseen_only) {
-	Debconf::Config->reshow(1);
-}
-
-my @packages=@ARGV;
-if (! @packages) {
-	print STDERR "$0: ".gettext("please specify a package to reconfigure")."\n";
-	exit 1;
-}
-
-$ENV{DEBCONF_RECONFIGURE}=1;
-
-my %initial_triggers=map { $_ => 1 } triggers_pending();
-
-my $original_cwd=getcwd();
-
-foreach my $pkg (@packages) {
-	$frontend->default_title($pkg);
-	$frontend->info(undef);
-
-	$_=`dpkg --status $pkg`;
-	my ($version)=m/Version: (.*)\n/;
-	my ($status)=m/Status: (.*)\n/;
-	my ($package)=m/Package: (.*)\n/;
-	my ($arch)=m/Architecture: (.*)\n/;
-	if (! $force) {
-		if (! defined $status || $status =~ m/not-installed$/) {
-			print STDERR "$0: ".sprintf(gettext("%s is not installed"), $pkg)."\n";
-			exit 1;
-		}
-		if ($status !~ m/ ok installed$/) {
-			print STDERR "$0: ".sprintf(gettext("%s is broken or not fully installed"), $pkg)."\n";
-			exit 1;
-		}
-	}
-	
-	my @control_paths=`dpkg-query --control-path $pkg`;
-	map chomp, @control_paths;
-	my $control_path = sub {
-		my $file = shift;
-		my $path = (grep /\.\Q$file\E$/, @control_paths)[0];
-		chomp($path) if defined $path;
-		return $path;
-	};
-
-	if ($reload) {
-		my $templates=$control_path->('templates');
-		if ($templates and -e $templates) {
-			Debconf::Template->load($templates, $pkg);
-		}
-	}
-
-	foreach my $info (['prerm',    'upgrade',     $version],
-			  ['preinst',  'upgrade',     $version],
-			  ['config',   'reconfigure', $version],
-			  ['postinst', 'configure',   $version]) {
-		my $script=shift @$info;
-		my $path_script=$control_path->($script);
-
-		next unless $path_script and -x $path_script;
-
-		my $is_confmodule='';
-
-		$ENV{DPKG_MAINTSCRIPT_PACKAGE}=$package;
-		$ENV{DPKG_MAINTSCRIPT_ARCH}=$arch;
-		$ENV{DPKG_MAINTSCRIPT_NAME}=$script;
-
-		if ($script ne 'config') {
-			open (IN, "<$path_script");
-			while (<IN>) {
-				if (/confmodule/i) {
-					$is_confmodule=1;
-					last;
-				}
-			}
-			close IN;
-		}
-		
-		chdir('/');
-		if ($script eq 'config' || $is_confmodule) {
-			my $confmodule=make_confmodule($path_script, @$info);
-	
-			$confmodule->owner($pkg);
-		
-			1 while ($confmodule->communicate);
-	
-			exit $confmodule->exitcode if $confmodule->exitcode > 0;
-		}
-		else {
-			run_external($path_script, @$info);
-		}
-		chdir($original_cwd);
-	}
-}
-
-my @new_triggers;
-do {
-	@new_triggers=();
-	foreach my $trigpend (triggers_pending()) {
-		push @new_triggers, $trigpend
-			if not exists $initial_triggers{$trigpend};
-	}
-	if (@new_triggers) {
-		chdir('/');
-		run_external("dpkg", "--configure", @new_triggers);
-		chdir($original_cwd);
-	}
-} while (@new_triggers);
-
-$frontend->shutdown;
-
-Debconf::Db->save;
-
-sub run_external {
-	Debconf::Db->save;
-	
-	delete $ENV{DEBIAN_HAS_FRONTEND};
-	my $ret=system(@_);
-	if (int($ret / 256) != 0) {
-		exit int($ret / 256);
-	}
-	$ENV{DEBIAN_HAS_FRONTEND}=1;
-	
-	Debconf::Db->load;
-}
-
-sub triggers_pending {
-	my @ret;
-	local $_;
-
-	open (QUERY, '-|', 'dpkg-query', '-W',
-		'-f', '${Package} ${binary:Package}\t${Triggers-Pending}\n');
-	while (<QUERY>) {
-		chomp;
-		my ($pkgnames, $triggers) = split /\t/;
-		if (length $triggers) {
-			my ($pkg, $binpkg) = split ' ', $pkgnames;
-			push @ret, (length $binpkg ? $binpkg : $pkg);
-		}
-	}
-	close QUERY;
-
-	return @ret;
-}
-
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           ELF              p;  4   Œq      4    (      4   4   4   `  `           ”  ”  ”                             8  8                       ,  ,            P   P   P  $  $           Xm  X}  X}  ´  Ä           `m  `}  `}               ¨  ¨  ¨  D   D         Påtd(Z  (Z  (Z  Œ   Œ         Qåtd                          RåtdXm  X}  X}  ¨  ¨        /lib/ld-linux.so.2           GNU •‡!‹ì„B\øgv•“fq…§         GNU                  _                 _   ­KãÀ                ›              «             J             ¤             ó              8             Ì                            ,             Á              ‡             é             ‹                          Î             ¥             Ó             ~             ğ             E             .             c             ™                          ß             6             ÿ                          †              ¼                          s             Š                                        o          "   Q             Ñ             ¢             h             Ø             ã             ¦             Ô             %               †             k             ´             `                          ²             n             $                          ı             X             ÷             ğ             4              *             ı             ¹             +             
-             Á             ç             Ç             ~             Ÿ             S             í             G             k             n                           B             ‹                                       B               ¼             ­              À             Ä             Ø             L             ¥                          ¨                          \                           Õ              ß             ø  P        _ITM_deregisterTMCloneTable com_err __gmon_start__ error_message _ITM_registerTMCloneTable ext2fs_file_open2 ext2fs_block_bitmap_loc ext2fs_group_of_blk2 ext2fs_read_inode et_ext2_error_table ext2fs_read_bitmaps ext2fs_badblocks_list_iterate ext2fs_file_read ext2fs_inode_table_loc ext2fs_badblocks_list_free io_channel_read_blk64 ext2fs_badblocks_list_iterate_end ext2fs_inode_bitmap_checksum ext2fs_group_desc_csum ext2fs_group_first_block2 ext2fs_bg_free_inodes_count ext2fs_read_bb_inode unix_io_manager ext2fs_get_mem ext2fs_file_close ext2fs_test_bit ext2fs_group_last_block2 ext2fs_badblocks_list_iterate_begin ext2fs_get_inode_bitmap_range2 ext2fs_super_and_bgd_loc2 ext2fs_block_bitmap_checksum ext2fs_close_free ext2fs_mmp_read ext2fs_bg_free_blocks_count ext2fs_open ext2fs_get_block_bitmap_range2 ext2fs_inode_bitmap_loc ext2fs_mmp_start ext2fs_bg_itable_unused ext2fs_bg_checksum ext2fs_bg_flags ext2fs_bg_used_dirs_count set_com_err_gettext add_error_table remove_error_table ext2fs_open_file ext2fs_fstat ext2fs_open2 list_super e2p_list_journal_super blkid_probe_lookup_value blkid_probe_enable_partitions blkid_put_cache blkid_get_tag_value blkid_new_probe_from_filename blkid_probe_enable_superblocks blkid_get_cache blkid_do_fullprobe blkid_free_probe _IO_stdin_used strchr optind bindtextdomain getopt __printf_chk __libc_start_main strcmp perror putchar strtoul getenv __cxa_finalize strrchr exit __fprintf_chk ctime fputc fputs strstr strlen stdout optarg setlocale fwrite malloc dcgettext stderr memcpy __errno_location __stack_chk_fail libext2fs.so.2 libcom_err.so.2 libe2p.so.2 libblkid.so.1 libc.so.6 BLKID_1.0 BLKID_2.17 BLKID_2.15 GLIBC_2.3.4 GLIBC_2.1.3 GLIBC_2.4 GLIBC_2.34 GLIBC_2.0                                                                  	              	                     D     @   eÚ   \     ·A¦   f     µA¦   q        R         ti	  	 |     si	   ˆ     ii   ”     ´‘–        ii   ©      X}     \}     ì     €     €     Ğ    Ô    Ø    Ü  $  à  -  ä  0  è  >  ğ  G  ô  P  ø  R  ü  S  „~    ˆ~    Œ~    ~    ”~    ˜~    œ~     ~  	  ¤~  
-  ¨~    ¬~    °~    ´~    ¸~    ¼~    À~    Ä~    È~    Ì~    Ğ~    Ô~    Ø~    Ü~    à~    ä~    è~    ì~    ğ~    ô~     ø~  !  ü~  "     #    %    &    '    (    )    *    +     ,  $  .  (  /  ,  1  0  2  4  3  8  4  <  5  @  6  D  7  H  8  L  9  P  :  T  ;  X  <  \  =  `  ?  d  @  h  A  l  B  p  C  t  D  x  E  |  F  €  H  „  I  ˆ  J  Œ  K    L  ”  M  ˜  N  œ  O     Q  ¤  T  ¨  U  ¬  V  °  W  ´  X  ¸  Y  ¼  Z  À  [  Ä  \  È  ]  Ì  ^                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          Sƒìè—  Ão^  ‹ƒh  …ÀtÿĞƒÄ[Ãÿ³   ÿ£       ÿ£   h    éàÿÿÿÿ£   h   éĞÿÿÿÿ£   h   éÀÿÿÿÿ£   h   é°ÿÿÿÿ£   h    é ÿÿÿÿ£    h(   éÿÿÿÿ£$   h0   é€ÿÿÿÿ£(   h8   épÿÿÿÿ£,   h@   é`ÿÿÿÿ£0   hH   éPÿÿÿÿ£4   hP   é@ÿÿÿÿ£8   hX   é0ÿÿÿÿ£<   h`   é ÿÿÿÿ£@   hh   éÿÿÿÿ£D   hp   é ÿÿÿÿ£H   hx   éğşÿÿÿ£L   h€   éàşÿÿÿ£P   hˆ   éĞşÿÿÿ£T   h   éÀşÿÿÿ£X   h˜   é°şÿÿÿ£\   h    é şÿÿÿ£`   h¨   éşÿÿÿ£d   h°   é€şÿÿÿ£h   h¸   épşÿÿÿ£l   hÀ   é`şÿÿÿ£p   hÈ   éPşÿÿÿ£t   hĞ   é@şÿÿÿ£x   hØ   é0şÿÿÿ£|   hà   é şÿÿÿ£€   hè   éşÿÿÿ£„   hğ   é şÿÿÿ£ˆ   hø   éğıÿÿÿ£Œ   h   éàıÿÿÿ£   h  éĞıÿÿÿ£”   h  éÀıÿÿÿ£˜   h  é°ıÿÿÿ£œ   h   é ıÿÿÿ£    h(  éıÿÿÿ£¤   h0  é€ıÿÿÿ£¨   h8  épıÿÿÿ£¬   h@  é`ıÿÿÿ£°   hH  éPıÿÿÿ£´   hP  é@ıÿÿÿ£¸   hX  é0ıÿÿÿ£¼   h`  é ıÿÿÿ£À   hh  éıÿÿÿ£Ä   hp  é ıÿÿÿ£È   hx  éğüÿÿÿ£Ì   h€  éàüÿÿÿ£Ğ   hˆ  éĞüÿÿÿ£Ô   h  éÀüÿÿÿ£Ø   h˜  é°üÿÿÿ£Ü   h   é üÿÿÿ£à   h¨  éüÿÿÿ£ä   h°  é€üÿÿÿ£è   h¸  épüÿÿÿ£ì   hÀ  é`üÿÿÿ£ğ   hÈ  éPüÿÿÿ£ô   hĞ  é@üÿÿÿ£ø   hØ  é0üÿÿÿ£ü   hà  é üÿÿÿ£   hè  éüÿÿÿ£  hğ  é üÿÿÿ£  hø  éğûÿÿÿ£  h   éàûÿÿÿ£  h  éĞûÿÿÿ£  h  éÀûÿÿÿ£  h  é°ûÿÿÿ£  h   é ûÿÿÿ£   h(  éûÿÿÿ£$  h0  é€ûÿÿÿ£(  h8  épûÿÿÿ£,  h@  é`ûÿÿÿ£0  hH  éPûÿÿÿ£4  hP  é@ûÿÿÿ£8  hX  é0ûÿÿÿ£<  h`  é ûÿÿÿ£@  hh  éûÿÿÿ£D  hp  é ûÿÿÿ£H  hx  éğúÿÿÿ£L  h€  éàúÿÿÿ£P  hˆ  éĞúÿÿÿ£T  h  éÀúÿÿÿ£d  f        L$ƒäğÿqüU‰åWVSè  ÃóX  QìÀ   ‹A‹1‰E´e¡   ‰Eä1ÀƒhÙÿÿ‰…Pÿÿÿ‰ÇPjè%şÿÿXZWj èşÿÿYƒÍÖÿÿ_»ßÖÿÿPWè¶şÿÿ‰<$è.üÿÿXÿ³l  èÿÿÿ‹“€  ‰•Tÿÿÿ‰$èşÿÿƒÄ…ö„Ú  ‹E´‹8…ÿ„Í  ƒìj/WèËıÿÿZY…ÀPƒéÖÿÿEú‰»  PWèşùÿÿÇE    ƒÄ…À„Ú  ‹E ÇE˜    Ç…tÿÿÿ    ‰E€ƒ0×ÿÿ‰E¨EØÇEœ    Ç…xÿÿÿ    Ç…hÿÿÿ    Ç…\ÿÿÿ    Ç…|ÿÿÿ    Ç…pÿÿÿ    ‰Eˆ‰u¬´&    v ƒìÿu¨ÿu´ÿu¬è?üÿÿƒÄƒøÿ„•  ƒèVƒø"‡ş  ‹Œƒ|ÙÿÿÙÿát& ƒƒœ  ë¿´&    ‹ƒ„  ƒì‹8Wè×ûÿÿp‰4$èLûÿÿƒÄ…À„  ƒìVWP‰E°èóùÿÿ‹M°ƒÄƒ×ÿÿ‰E¤ƒiÙÿÿ‰ÏÇE„    €? ÇE    ‰…`ÿÿÿ‰Xÿÿÿ„±   ´&    fƒìj,WèUûÿÿƒÄ‰EØ‰Æ…Àt	Æ  ‹EØpƒìj=Wè5ûÿÿƒÄ…À„j  Æ  ƒìƒÀ‰E°ÿu¤Wè…øÿÿƒÄ…Àt€?s…•  €b…‹  € …  ƒìj ÿuˆÿu°èĞúÿÿƒÄÇEœ    ‰E˜‹EØ€8 …´  …öt‰÷€? …Xÿÿÿ‹E‹Xÿÿÿ…À…ò  ƒìQè®øÿÿƒÄévşÿÿ¶    ‹…|ÿÿÿƒE ƒE€…À„Zşÿÿ‰…\ÿÿÿ1À‰…|ÿÿÿéGşÿÿ´&    ‹E …À„Û  ƒ…\ÿÿÿé)şÿÿ´&    fƒE€éşÿÿ´&    ƒ…xÿÿÿéşÿÿt& ƒ…hÿÿÿéôıÿÿt& ƒ…pÿÿÿéäıÿÿt& ƒìh ·+èƒúÿÿƒÄ‰Æƒ%×ÿÿjPj è~øÿÿVP‹ƒ\  jÿ0è]ûÿÿƒÄj è“ùÿÿv ƒìÿu¤Wè$÷ÿÿƒÄ…Àt-€?s„  PPƒiÙÿÿPWè÷ÿÿƒÄ…ÀtPPƒ"×ÿÿPWƒÄƒE‰}„é­şÿÿt& ƒìÿµ`ÿÿÿWèÑöÿÿƒÄ…ÀtPPƒ"×ÿÿPWè»öÿÿƒÄ…ÀuÄƒìEØj Pÿu°è#ùÿÿƒÄ‰…tÿÿÿ‹EØ€8 „WşÿÿPƒÓÿÿjë	RƒôÒÿÿjPj è¢÷ÿÿ‹»\  ÿu°Pjÿ7èúÿÿƒEƒÄ …ö…şÿÿ‹Xÿÿÿ‹E„‹•Pÿÿÿ‰M´…ÀEĞPƒ<ÓÿÿjP‰Öj èV÷ÿÿVPjÿ7è;úÿÿ‹M´ƒÄQè¯öÿÿÇ$   ècøÿÿ€b…åşÿÿ€ „ÿşÿÿéÖşÿÿƒ…|ÿÿÿéNüÿÿ‹u¬‹“`  Fÿ;…a
-  ƒ½hÿÿÿ‰2‹U´öæ üÿÿ‹‚Æ ”ƒ½|ÿÿÿ ‰ƒ   tÎ    ƒ}€ …ò  ‹U˜‹Mœ‰u´‹»x  ‹µtÿÿÿ‰Ğ‰U°	ÈEÀ‰E¬ƒ;×ÿÿ•Eˆ1É‰M˜‰M¨‰EëLt& ƒìÿu¬RVÿu°ÿu´PèŒöÿÿƒÄ ‰ÂM´    …Òt|‹E¨…À…3	  ƒì‰U¨jÿuj è?öÿÿƒÄ‰E˜‹‹ƒ   …öu­€}ˆ t§ÇE¤   ¾   ë´&    föƒm¤t!ƒìÿu¬ÿ7Vÿu°ÿu´ÿ³   èöÿÿƒÄ …Àu×‰Âéyÿÿÿ‹uÀ‹FfÇFh ‹P`öÂ€t
-Çƒ˜     ƒ}  „÷   €æ„  ‹l  h  „ş  ƒ½\ÿÿÿ „5  ‰ğè‰  PPƒS×ÿÿPjè™÷ÿÿ‹EÀ‹@‹l  ‹€h  è¢  Ç$
-   è÷ÿÿƒÄƒ}¨ tFÿ³   ÿu˜ÿu¨ÿ³  èÖõÿÿƒÄƒSÙÿÿjPj è#õÿÿƒÄPƒæÕÿÿPjè1÷ÿÿÇE¨   ƒÄƒìÿu¬è<÷ÿÿZÿµTÿÿÿè ôÿÿ‹U¨ƒÄ‹Eäe+   …€  eğ‰ĞY[^_]aüÃÎ   éşÿÿƒ½pÿÿÿ …Ğ  ƒ½xÿÿÿ „  Pƒˆ×ÿÿjPj è–ôÿÿ‹~‹NdƒÄ‰…|ÿÿÿ‹GÓè‰…hÿÿÿ1À‰…lÿÿÿöGe…¤  ‹W(‹G$‰•\ÿÿÿ‹V0‰…Xÿÿÿ‰U„…ÒtƒìÁèPè2õÿÿƒÄ‰E„‹F,‰E€…Àt‹…\ÿÿÿƒìÁèPèõÿÿƒÄ‰E€ƒL ¸€   t·GX‹Oº   ÓâƒÁ
-‰U´‹•\ÿÿÿ¯Â‹U´DÿÓè‰E´·‡Î   f‰…JÿÿÿPP‹ƒp  ‰E¤ÿ0j
-èDöÿÿ‹FƒÄö@`…İ  ‹F ‰…Lÿÿÿƒ½xÿÿÿ …,  ‹E´1ÿ‰u°Ç…tÿÿÿ   ™ƒÀÿ‰}´ƒÒÿ‰…`ÿÿÿ‰•dÿÿÿé)  WƒØÿÿjPj è`óÿÿƒÄ‰E ƒ!ØÿÿQjPj èIóÿÿ‹U ƒÄRPjèZõÿÿ‹EÈ‹UÌèo  ƒÄ¹   ‹EÔEĞ…w  ‹E¤‹‹EÜEØ„  ƒùWÀWƒàôRƒÀ,PèvõÿÿƒÄƒhØÿÿjPj èãòÿÿƒÄPƒæÕÿÿPjèñôÿÿ‹EØ‹UÜè  ƒÄVV‹E¤ÿ0j
-è5õÿÿƒÄ‹E¤‹‰U Pƒ~ØÿÿjPj è™òÿÿZ‹U YRPèíõÿÿ^‹u´_‹}°VWè>õÿÿè¹  XZVWè0õÿÿYÿuŒÿuˆ‰Ñ‰Â‰øÿu”ÿuj èf  ‹GƒÄ ö@e…ê  ƒìƒŸØÿÿPèóÿÿƒÄ…À‹E¤‹‰U „	  WƒµØÿÿjPj èòÿÿ_Z‹U RPègõÿÿ‹E¤ƒÄ‹ƒºØÿÿ‰U QjPj èëñÿÿ‹U ^_RPè?õÿÿ‹u°‹}´XZWVèĞóÿÿè  YXWVèÂóÿÿYÿuŒÿuˆ‰Ñ‰Â‰ğÿu”ÿuj è¸  ‹FƒÄ ö@e…È  ‹E¤‹‰U PƒÌØÿÿjPj èñÿÿZ‹U YRPèÓôÿÿ^_ÿu´ÿu°èõÿÿ…`ÿÿÿ•dÿÿÿ‰Æ‰×XZÿu´ÿu°èùôÿÿYYWVèP  ^‹u°_‹}´WVèáôÿÿYÿuŒÿuˆ‰Ñ‰Â‰ğÿu”ÿujè'  ƒÄWVèóÿÿƒÄ…À„!  ‹Pÿÿÿ‰MˆWW‹}´‹u°WVèZôÿÿ‰EXZ‰}´W‰÷Vè)ñÿÿY‰ÆXÿu´‰}°WèÉñÿÿƒÄ‰ÇƒøÔÿÿjPj è´ğÿÿ‹Mˆ‹UƒÄQRVÿµ|ÿÿÿWPjè¹òÿÿƒÄÿu´ÿu°èóÿÿƒÄ…À…ê  ‹u„…ö„”   ‹E¤‹ƒóØÿÿ‰UWjPj è\ğÿÿZ‹UYRPè°óÿÿ‹…Xÿÿÿ‰4$ƒàøP‹E°ÿµlÿÿÿÿµhÿÿÿÿp0è,óÿÿƒÄ …À„  “ÙÿÿVRPƒÙÿÿPè¬ğÿÿƒÄVV‹E¤ÿ0j
-è{òÿÿ‹E°1Ò‹@‹@$…hÿÿÿ•lÿÿÿƒÄ‹u€…ö„Š   ‹E¤‹‰UPƒ(ÙÿÿjPj è½ïÿÿZ‹UYRPèóÿÿ‹…\ÿÿÿ‰4$1ÒƒàøP‹…tÿÿÿRP‹E°ÿp,è?òÿÿƒÄ …À„  “8ÙÿÿWRPƒÙÿÿPèğÿÿƒÄQQ‹E¤ÿ0j
-èŞñÿÿ‹E°ƒÄ‹@‹@(…tÿÿÿƒE´‹E°‹U´;Pƒu  WW‹}´‹u°WVèúïÿÿ‰E‰U”XZWVèëîÿÿ‰Eˆ‰UŒYXEØj PEĞPEÈPWVè~ïÿÿƒÄ ƒ½xÿÿÿ …  ƒ¶×ÿÿQjPj èİîÿÿ‹u´ƒÄVPjèîğÿÿ_XÿuŒ‹Eÿuˆ‹U”èË  X‹E¤Zÿ0j)è-ñÿÿ‹}°ƒÄ‹G÷@d  tPPP‰u´VWèÏïÿÿ·ğXZÿu´‰}°WèÎíÿÿƒÄ·øƒÊ×ÿÿjPj èhîÿÿƒÄVPjè|ğÿÿƒÄ9ş…V  ‹}°‹GÇEÄ   ÷@d  tnQQÿu´ÿu°èÎíÿÿƒÄ‰Á¨tUÄƒê×ÿÿ‰M è´  ‹M öÁtUÄƒ÷×ÿÿ‰M è›  ‹M €átUÄƒØÿÿè…  ‹E¤ƒ}Ä ‹ uRRPj]èPğÿÿƒÄPP‹E¤ÿ0j
-è?ğÿÿƒÄƒ}´ „Aúÿÿ‹EÌEÈ…  1Ééxúÿÿƒj×ÿÿ‹³  QjPj èˆíÿÿVP‹ƒ\  jÿ0ègğÿÿƒÄ Ç…pÿÿÿ   ƒ}¨ …Ë  ‹…pÿÿÿ‰E¨éKøÿÿƒìƒóÖÿÿ‹»\  PƒşÖÿÿPƒ×ÿÿPjÿ7èğÿÿ1ÀƒÄ ‰E éòñÿÿ…Ò‰U´„3÷ÿÿ‹³   Pƒ;×ÿÿjPj èüìÿÿ‹U´VPRÿ³  è‹íÿÿƒÄƒ(ÔÿÿjPj èØìÿÿƒÄPƒæÕÿÿPjèæîÿÿ‹U´ƒÄú·+…Ê÷ÿÿPj jÿ³   è”  ‹U´ƒÄé¯÷ÿÿè´  ƒìPè»îÿÿ‹uÀƒÄ‹Fö@`…ô  ö@\tƒ¸à    …ü  ‹Fö@at‹l  h  …Ò  1Ò‰ğè  ƒ}€ …_  ‹EÀ³¤Ôÿÿ‹}¨‰u´`ÿÿßÿë#…ÿu3‹EÀ‰÷H    Rjÿu´j èìÿÿƒÄ‰E˜ƒìÿuÀè!ëÿÿƒÄ‰Æ…ÀuÉ‰µpÿÿÿ‹uÀ‰}¨é0÷ÿÿ‹€  ‰…LÿÿÿéøÿÿPƒ×ÿÿjPj èµëÿÿ‹~ƒÄ‰…|ÿÿÿé:÷ÿÿƒ5Øÿÿ‰M QjPj èëÿÿƒÄPƒæÕÿÿ‰…DÿÿÿPjè˜íÿÿ‹…Lÿÿÿ‰Æ‰ÇX‹EĞZ‹UÔÁÿƒÀÿƒÒÿğúRP‹EĞ‹UÔè\  ƒÄfƒ½Jÿÿÿ ‹M tNPƒMØÿÿjPj è+ëÿÿƒÄPÿµDÿÿÿjè:íÿÿX·…JÿÿÿuĞZ}Ô1ÒƒÀÿƒÒÿğúR‰úP‰ğè  ‹M ƒÄ…É„4øÿÿéøÿÿ‹gÙÿÿéÚùÿÿ‹u´ƒìƒ˜×ÿÿÿu”ÿuVPjèÛìÿÿƒÄ …öt‹EÌEÈ„  ƒœ×ÿÿÿuÌÿuÈPjè´ìÿÿƒÄ‹UÔ‹EĞ‰Ñ	Á…U  ‹UÜ‹EØ‰Ñ	Á„-  RPƒœ×ÿÿPjèìÿÿƒÄQQ‹}´‹u°WVèÿíÿÿ‰E‰U”XZ‰}´W‰u°Vè:ìÿÿY‰ÆXÿu´‰×ÿu°èéìÿÿÿu”ÿuWVRPƒ¦×ÿÿPjè1ìÿÿƒÄ0é½úÿÿƒØÿÿVjé“öÿÿƒ××ÿÿVjPj èêéÿÿƒÄWPjèşëÿÿ‹E°ƒÄ‹@é…ûÿÿVVÿu´ÿu°èCëÿÿƒÄ‰E ƒ‘ØÿÿjPj è­éÿÿ‹U ƒÄRPjè¾ëÿÿƒÄéş÷ÿÿVVÿu´ÿu°èìÿÿƒÄ‰EƒßØÿÿjPj èséÿÿ‹UƒÄRPjè„ëÿÿƒÄéÜøÿÿPPÿu´ÿu°è/èÿÿƒÄ‰E ƒ‘ØÿÿjPj è9éÿÿ‹U ƒÄRPjèJëÿÿƒÄéÜöÿÿƒ·ØÿÿVjéùöÿÿ‹E°‹P‹z$QQ‹Hd¸   Óà‰ùP‹E´ÿr‹U„è®
-  ƒÄéİøÿÿ‹E°‹@‹H(VV‹U€j‹E´jèŒ
-  ƒÄéXùÿÿ‹E„…ÀtƒìPè$èÿÿƒÄ‹E€…À„<ûÿÿƒìPèèÿÿƒÄé+ûÿÿÿ³   ÿu˜ÿu¨ÿ³  èéÿÿƒÄƒSÙÿÿjPj èkèÿÿƒÄPƒæÕÿÿPjèyêÿÿƒÄƒ½pÿÿÿ „BóÿÿéäúÿÿPPƒ¢×ÿÿPjèTêÿÿƒÄéÎıÿÿ‰ÆQ‰×Q‹LÿÿÿƒÆÿƒ×ÿ‰u‹u‰MˆÁùuˆ‰MŒ‰}”‹}”}ŒWVè  Ç$:   è¬éÿÿƒÄé†ıÿÿº   ‰ğè˜  ƒ}¨ „Çòÿÿÿ³   ÿu˜ÿu¨ÿ³  èWèÿÿƒÄƒSÙÿÿjPj è¤çÿÿƒÄPƒæÕÿÿPjè²éÿÿƒÄéƒòÿÿƒ¢×ÿÿVVPjèšéÿÿƒÄéáüÿÿƒìƒÈÔÿÿPèsèÿÿƒÄé½óÿÿƒìVè2êÿÿƒÄ‰Ç…À„¢   ‹V‰U´Pƒ;×ÿÿjPj è.çÿÿ‹U´RPWÿ³  è½çÿÿuHÔ€ƒÄ ƒù‡—ùÿÿ¸ôÿÿÓø¨…ˆùÿÿ‹¶˜   …öt@‹Fƒì‰EØEØPèĞæÿÿ‰$FPPFj PƒTÔÿÿj@ÿ³  P‹ƒ\  jÿ0è¥éÿÿƒÄ0Ç…pÿÿÿ   é9ùÿÿƒxÔÿÿÿvÿ³  Pjè¬èÿÿƒÄé1ñÿÿ‰ğèí  é şÿÿ‰ğèq  ‹uÀéúÿÿ‰ğèÒ  ‹uÀéõùÿÿèÅ  ‹»\  éĞîÿÿƒÈÒÿÿQjPj è9æÿÿ‹“\  ^_ÿ2Pè‰éÿÿÇ$   èMçÿÿffffff1í^‰áƒäğPTRè   ÃøB  j j QVÿ³t  èéäÿÿô‹$Ãff‹$Ãffffffèà   ÂÃB  Š”  ‚”  9Èt‹‚X  …ÀtU‰åƒìQÿĞƒÄÉÃt& Ã´&    è    ÂƒB  U‰åSŠ”  ‚”  ƒì)È‰ÃÁèÁûØÑøt‹’|  …Òt
-ƒìPQÿÒƒÄ‹]üÉÃ´&    fU‰åSèWÿÿÿÃ/B  ƒì€»”   u'‹ƒd  …Àtƒìÿ³Œ  èíèÿÿƒÄè5ÿÿÿÆƒ”  ‹]üÉÃ´&    fé[ÿÿÿ‹$ÃfffVSèùşÿÿÃÑA  ƒìjƒÑÿÿ‹³  Pj èºäÿÿVP‹ƒ\  jÿ0è™çÿÿƒÄjèÏåÿÿ´&    ´&    U1ÒWV‰ÆSè£şÿÿÃ{A  ì(  e¡   ‰„$  1À‹F|$Wh üÿÿ‹@RƒÀPÿvè[äÿÿƒÄ …À…€   |$À;9˜uF|$   u<‹F‹@\Áè
-ƒàP‹ƒp  ÿvWÿ0ènäÿÿƒÄ‹„$  e+   uYÄ  [^_]ÃPƒ ÒÿÿjPj èßãÿÿPƒæÕÿÿPj ÿ³  èjäÿÿƒÄjèğäÿÿ‰ÅƒÜÑÿÿRjPj è­ãÿÿPƒæÕÿÿPUëÍè  ´&    ¶    UWV‰ÆSè¥ıÿÿÃ}@  ì¬  e¡   ‰„$œ  ‹F‹¸à   öF	 t‹„$œ  e+   …·   Ä¬  [^_]ÃPT$ R‰T$WVèİáÿÿƒÄ‹T$…À‰Å…   ƒìD$$Pj RWVèªæÿÿƒÄ ‰Ç…À…Ÿ   j h   ¼$¤   Wÿt$$èÕáÿÿƒÄ‰Å…À…–   ƒìÿt$$è,âÿÿƒÄ¼$œ   À;9˜…   ‹F‹@\Áè
-ƒàP‹ƒp  ÿvWÿ0èúâÿÿƒÄé5ÿÿÿèı  Pƒ(ÕÿÿjPj è|âÿÿPƒæÕÿÿPUÿ³  èãÿÿƒÄjèãÿÿƒDÕÿÿUjPj èMâÿÿPƒæÕÿÿPWëÏƒ0ÒÿÿVjë³PƒTÒÿÿjPj è&âÿÿZ‹“\  Yÿ2PèvåÿÿÇ$   è:ãÿÿ´&    v UWV‰ÆSèüÿÿÃí>  ƒì,e¡   ‰D$‹†˜   …À„A  P‹Fÿ°l  ÿ°h  VèNáÿÿƒÄ‰Å=·+„À   …À…Ñ   ‹¶˜   ƒì‹F‰D$$ƒ|ÕÿÿPèšâÿÿƒÄƒ‡Õÿÿÿ6Pjè—ãÿÿ·FpƒÄPƒœÕÿÿPjèãÿÿƒÄƒ¸ÕÿÿÿvPjèmãÿÿXD$$Pè2áÿÿƒÄPƒÑÕÿÿPjèPãÿÿƒéÕÿÿÿvÿvPjè<ãÿÿƒÄ FƒÆPPƒÖÿÿj@Pjè"ãÿÿƒÖÿÿVj PjèãÿÿƒÄ ‹D$e+   …˜   ƒÄ,[^_]Ã‹F‹V‹¸l  ‹°h  ‰T$ƒ€ÒÿÿRjPj è®àÿÿYZ‹T$RWVPUÿ³  è8áÿÿƒÄ ë¥†˜   WWPÿvè’âÿÿƒÄ‰Ç…Àu‹†˜   éšşÿÿƒ`ÕÿÿQjPj è]àÿÿƒÄPWÿ³  èíàÿÿƒÄéWÿÿÿè°
-  UWVSèWúÿÿÃ/=  ƒì4‰T$e‹   ‰T$$1ÒT$ÇD$    RPèJãÿÿƒÄ…À…ª   VVD$Pÿt$èâÿÿƒÄ‰Æ…À…Ù   ƒ|$ „—   »=Öÿÿ‰ıt$ë"´&    f…íDïƒìÿt$U1íjèÊáÿÿƒÄƒìVÿt$ èZãÿÿƒÄ…ÀuÓƒìÿt$ è×âÿÿƒÄƒ|$ t^ƒìÿt$èáÿÿƒÄ‹D$e+   …   ƒÄ,[^_]ÃWj PƒAÖÿÿPèåßÿÿƒÄëÒƒtÖÿÿR»8ÖÿÿjPj è)ßÿÿƒÄ‰ÅéPÿÿÿPP‹ƒp  ÿ0j
-èáÿÿƒÄëŒƒVÖÿÿQjPj èøŞÿÿPƒæÕÿÿPƒ¤ÒÿÿVPèƒßÿÿƒÄÿt$èwàÿÿƒÄéaÿÿÿè:	  ´&    v SèÚøÿÿÃ²;  ƒì‹‹œ  …ÉtG‹‹˜  …ÉuRPƒ¡ÖÿÿPjè­àÿÿƒÄƒÄ[Ãt& RPƒÖÿÿPjèàÿÿƒÄƒÄ[Ã´&    RPƒ¯ÖÿÿPjèpàÿÿƒÄƒÄ[Ã´&    UW‰ÇVSèUøÿÿÃ-;  ƒì‹D$0‰$1Ò÷t$4‰ú¯ÑĞ‰D$‹ƒp  ‰D$…É„˜   ‰Î1í1ÿë´&    v ƒÅ9õsƒìÿt$Uè¬àÿÿƒÄ…Àuå…ÿ…½   ‹D$1Ò‰ïè¯D$4èùşÿÿ9õsS‰÷‰l$‹4$ë´&    v E9Çty‰ÅƒìVUè]àÿÿƒÄ…Àtæ‰ş‰ï‹l$‰ùƒï9ïu‰Í¿   9õrƒÄ[^_]Ãƒï‰ét& ‰L$ƒì‹D$ÿ0j-èÄßÿÿ‹D$1Òø¯D$DèrşÿÿƒÄ‹L$ë´´&    f‰ş‰ï‹l$‰ñë›t& ƒìƒƒÖÿÿPjèßÿÿƒÄé*ÿÿÿ´&    WVS‹t$è÷ÿÿÃÜ9  ‹|$‹‹œ  …ÉtP‹‹˜  …Éu&ƒìWVRPƒ˜ÖÿÿPjèÑŞÿÿƒÄ [^_Ã´&    v ƒìWVRPƒ†ÖÿÿPjè«ŞÿÿƒÄ [^_Ãt& ƒìWVRPƒªÖÿÿPjè‹ŞÿÿƒÄ [^_Ãt& UW‰ÇVSèuöÿÿÃM9  ƒì‹
-‹«p  ‹E …Ét5Pƒ´Öÿÿ‰ÖjjPèêÜÿÿÇ    ƒÄƒìÿu WèußÿÿƒÄ[^_]Ãt& PƒƒÖÿÿjjPè·ÜÿÿƒÄëÑfUWV‰ÆSèöÿÿÃİ8  ƒì‹D$@‹|$4‹l$8‰$‰\$‰Ë‰Ñ‹T$<9ù‰Øèr)‹$9ÊØr ‰È‰Ú1ø1ê	ĞudöD$0t]ƒÄ[^_]Ãt& ‹Fö@atêƒìSQ‰L$‰\$V‹\$è°Ûÿÿ‰ÅXZUVè5Üÿÿ‹L$)Áƒ¾ÖÿÿQUPjèoİÿÿƒÄ ƒÄ[^_]Ãt& ƒì)ùQ‹\$ƒ·ÖÿÿPjèHİÿÿƒÄƒÄ[^_]ÃffffffUWVSè'õÿÿÃÿ7  ì   e¡   ‰„$€   1À‹´$¤   ÇD$    ‹¬$¬   h¶  j Vè™ŞÿÿƒÄ‰Ç…Àˆ¬   ƒìD$$PWèÜÿÿƒÄ…Àˆ³  ƒìWè*Şÿÿ‹D$<ƒÄ% ğ  = `  „Û   ‹„$¤   ƒà…ítÇE     …Àu2ö„$¤   …Ñ   ¸   ‹T$|e+   …q  ÄŒ   [^_]Ãv ƒìƒˆÚÿÿjPj è%ÚÿÿƒÄVPjè9ÜÿÿƒÄ1Àë»fèÛÛÿÿ‰Á‹ ƒø„f  ‰L$ƒìPèáÛÿÿƒÄ‰ÇƒÛÿÿjPj èÜÙÿÿ‰<$V‹³\  Pjÿ6è¸Üÿÿ‹L$(ƒÄ ƒ9„î  ƒìjèŞÚÿÿ¶    …í„6ÿÿÿÇE    ö„$¤   „/ÿÿÿƒìj D$Pè¬ÜÿÿƒÄ…À‰‰   ƒìVè¨ØÿÿƒÄ‰Ç…À„ÿşÿÿƒìjPèÙÿÿƒÄ…ÀxIƒìj Wè¾ØÿÿƒÄ…Àx7ƒìWèNÚÿÿƒÄ…Àx'j D$Pƒ¨ÛÿÿPWè3ØÿÿƒÄ…À„   ´&    ƒìWèGÛÿÿƒÄé“şÿÿ´&    ƒìƒªÛÿÿVPÿt$èDÙÿÿƒÄ‰Å…À„§  ƒìƒ0ÛÿÿVPÿt$è#Ùÿÿ‰ÇXÿt$è‡ØÿÿƒÄ…ÿ„ü  ƒìƒ¬ÚÿÿjPj è‰Øÿÿ‰<$UVPjèœÚÿÿƒÄ €} e…·   €}x…­   €}t…£   ƒìD$‰D$P‹ƒx  ÿ0j j h   j VèæÙÿÿƒÄ …Àuw‹D$‹p‹F,…À„¢  ‰D$€¾ˆ    „à  ƒìÆˆ   D$$Pèé×ÿÿ‰D$ƒÄƒTÛÿÿjPj èâ×ÿÿ‹L$‰$Vj@PjèğÙÿÿƒÄ ƒìÿt$èÚÿÿƒÄ¶    ƒìUè×ÿÿ‰<$è×ÿÿƒÄ1ÀéFıÿÿt& ö„$¤   …º  ö„$¤   „~ıÿÿ‰L$ƒìh¶  j@Vè8ÛÿÿƒÄ‹L$…À‰Çˆ³  ö„$¤   „üÿÿƒìƒúÚÿÿjPj è6×ÿÿƒÄVPjèJÙÿÿƒÄéfüÿÿfƒìÿt$èôÖÿÿƒÄé›ıÿÿt& ‹l$ƒØÚÿÿƒìjPj èñÖÿÿ‰4$UP‹ƒ\  jÿ0èÍÙÿÿƒÄWè$ÙÿÿƒÄ1Àésüÿÿƒ@Úÿÿ‹6RjPj è·ÖÿÿY_VPèÚÿÿƒÄéîüÿÿ¶    ƒìƒ6ÛÿÿjPj èÖÿÿUVPjè£ØÿÿƒÄ éşÿÿ‹†  …Àua‹F0…À„™şÿÿ‰D$ƒìD$$PèEÖÿÿƒÄj‰Æƒ“ÛÿÿPj è@ÖÿÿƒÄVPjèTØÿÿƒÄé_şÿÿƒìD$$PèÖÿÿƒÄ‰ÆjƒpÛÿÿëÈ‰D$ƒìD$$PèïÕÿÿƒÄ‰Æjƒ„Ûÿÿë¨ƒìƒ+ÛÿÿPè‘ÖÿÿÇ$   è×ÿÿè@   ƒÚÿÿUjPj è¿ÕÿÿVP‹ƒ\  jÿ0èØÿÿƒÄjèÔÖÿÿ‹éŸûÿÿffffffSèªïÿÿÃ‚2  ƒìè¬ÕÿÿSƒìè“ïÿÿÃk2  ƒÄ[Ã                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             Usage: %s [-bfghimxV] [-o superblock=<num>] [-o blocksize=<num>] device
-    while reading journal superblock    Couldn't find journal superblock magic numbers  while reading journal super block   Journal superblock magic number invalid!
-   reading MMP block %llu from '%s'
-   ext2fs_badblocks_list_iterate_begin Couldn't allocate memory to parse options!
- Invalid superblock parameter: %s
-   Invalid blocksize parameter: %s
-    
-Bad extended option(s) specified: %s
-
-Extended options are separated by commas, and may take an argument which
-	is set off by an equals ('=') sign.
-
-Valid extended options are:
-	superblock=<superblock number>
-	blocksize=<blocksize>
-   Couldn't find valid filesystem superblock.
- %s: MMP update by '%.*s%.*s' at %s  %s: it is safe to mount '%s', MMP is clean
- while trying to read '%s' bitmaps
-  group:block:super:gdt:bbitmap:ibitmap:itable    
-  %u free %s, %u free inodes, %u directories%s while reading journal inode while opening journal inode failed to alloc MMP buffer
- MMP_block:     mmp_magic: 0x%x
-     mmp_check_interval: %d
-     mmp_sequence: %#08x
-     mmp_update_date: %s     mmp_update_time: %llu
-     mmp_node_name: %.*s
-     mmp_device_name: %.*s
- , %u %u
- ext2fs_read_bb_inode while printing bad block list Bad blocks: %u ,  0x%08llx-0x%08llx 0x%04llx-0x%04llx %llu-%llu  [  (+%u)  (bg #%u + %u) /usr/share/locale e2fsprogs mmpstatus 5-Feb-2023 1.47.0 dumpe2fs %s (%s)
- superblock bs 	Using %s
- bfghimxVo: while trying to open %s     mmp_block_number:  %s: MMP feature not enabled.
- blocks clusters %lu:%llu: -1: %llu:%llu:%llu
- Group %lu: (Blocks   csum 0x%04x  (EXPECTED 0x%04x) INODE_UNINIT BLOCK_UNINIT ITABLE_ZEROED Primary Backup   %s superblock at  , Group descriptors at  
-  Reserved GDT blocks at   Group descriptor at    Block bitmap at  , csum 0x%08x DUMPE2FS_IGNORE_80COL , 
-   Inode bitmap at  
-  Inode table at  , %u unused inodes
-   Free blocks:  while reading block bitmap list_desc   Free inodes:  while reading inode bitmap *** Run e2fsck now!
-
- blocksize dumpe2fs hªÿÿo¶ÿÿo¶ÿÿo¶ÿÿo¶ÿÿo¶ÿÿo¶ÿÿo¶ÿÿo¶ÿÿo¶ÿÿo¶ÿÿo¶ÿÿXªÿÿo¶ÿÿo¶ÿÿo¶ÿÿHªÿÿ8ªÿÿ(ªÿÿªÿÿo¶ÿÿo¶ÿÿo¶ÿÿØ©ÿÿo¶ÿÿ¨ÿÿo¶ÿÿo¶ÿÿo¶ÿÿo¶ÿÿo¶ÿÿo¶ÿÿo¶ÿÿo¶ÿÿ€¨ÿÿThe file %s does not exist and no size was specified.
-  
-The device apparently does not exist; did you specify it correctly?
-   %s is not a block special device.
-  %s contains a %s file system labelled '%s'
- Found a %s partition table in %s
- Creating regular file %s
- Could not open %s: %s
- stat LABEL %s contains a %s file system
- 	last mounted on %.*s on %s 	last mounted on %s 	created on %s 	last modified on %s PTTYPE  ;ˆ      øÅÿÿĞ   8Ëÿÿô   HËÿÿh  Háÿÿ¤   xâÿÿ  ÈâÿÿD  Èãÿÿü  Xåÿÿ  çÿÿ  ˜èÿÿğ  éÿÿT  hêÿÿÄ  øêÿÿX  hëÿÿÈ  Hìÿÿ°  ÈñÿÿÜ
-         zR |ˆ      œàÿÿ,              zR |ˆ          Åÿÿ@   FJtx ?;*2$"   @   <Êÿÿ       8   T   háÿÿA    A†AƒNBMB F$A(H,B0HB    ´      |áÿÿó    A…C‡A†CƒQ¼WÀEÄDÈDÌCĞH°i´I¸A¼BÀH°V
-AÃAÆAÇAÅAA´H¸A¼BÀFÄGÈBÌFĞH¼BÀE°I
-´B¸A¼BÀFÄGÈAÌB    H  Äáÿÿ†   A…A‡A†CƒQÀ	v
-AÃAÆAÇAÅAAÄ	EÈ	EÌ	AĞ	HÀ	QÌ	EĞ	BÔ	AØ	AÜ	Aà	HÀ	LÄ	EÈ	HÌ	DĞ	HÀ	MÌ	DĞ	HÀ	^Ä	IÈ	AÌ	BĞ	HÀ	KÄ	HÈ	AÌ	BĞ	FÔ	GØ	AÜ	Fà	HÌ	BĞ	EÀ	G
-Ä	BÈ	AÌ	BĞ	FÔ	GØ	AÜ	BG
-Ä	BÈ	BAÄ	HÈ	AÌ	BĞ	FÌ	GÈ	BÌ	AĞ	      d  8âÿÿÀ   A…A‡A†CƒN@YDIHFLAPH@^LNPHDHHALBPLDAHGLBPHDIHALBPFLEPHDAHGLBPNTCXA\B`H@GDHHALBPLTBXA\B`H@T
-AÃAÆAÇAÅA]DBHALBPFLAHELAPATAXA\F`H@IDAHALCPH@XDBHALBPHDAHALFPH@Ğ   h  ôâÿÿv   A…A‡A†AƒNH^LAPH@IDAHELDPH@tDDHALDPH@CHALDPH@GLDPH@JLDPH@T
-AÃAÆAÇAÅAADBHALGPH@IDHHALBPH@HDAHHLBPH@IDBHALBPFTGXG\A`HLDPH@   `   <   ãÿÿx    AƒNUAGB HC
-AÃFAAGB HC
-AÃIAAGB HCAÃ   l      ¼ãÿÿI   A…A‡C†AƒN0F8D<A@H0E8A<A@H0c
-AÃAÆAÇAÅAQ8F<B@Z0b8G<B@H0     œäÿÿŒ    A‡A†AƒjAA A$A(G,B0HA
-ÃAÆAÇKCAA A$A(G,B0HA
-ÃAÆAÇECAA A$A(G,B0HAÃAÆAÇ  l   ¤  ˜äÿÿn    A…A‡C†AƒN P$J(B,A0N C(C,A0HAÃAÆAÇAÅF ƒ…†‡A$H(B,A0H    œ     ˜äÿÿÓ    A…A‡A†CƒN0B
-AÃAÆAÇAÅFL4A8A<I@L<A8A<A@RDAHALBPH0C
-AÃAÆAÇAÅEC4C8K<B@H0CAÃAÆAÇAÅ  D   ´  ØÃÿÿó   D Iu Cu|uxutLup 
-Á AÃAÆAÇAÅCA (  ü  äÿÿs   A…A‡A†AƒQ¤j¨B¬A°H M¨E¬A°H K¬A°L S
-AÃAÆAÇAÅDC¤H¨A¬B°H¤A¨A¬B°H _¬A°H¤J¨A¬B°I´G¸B¼BÀL L
-¬B°K`¨B¬E°H K¬A°H M¨B¬A°H G¨B¬A°H G¬A°H F¤E¨G¬A°H S¬A°H O¤G¨A¬D°H M¤G¨A¬D°H¬D°H K¤H¨A¬B°I´A¸A¼BÀH a¤I¨H¬B°B´E¸B¼AÀH j¬K°L¤H¨A¬B°M´B¸A¼BÀH C¬D°H I¬A°P o¤E¨B¬A°H _¤H¨A¬B°H¤A¨A¬B°H J¬D°H V¤B¨A¬B°I´A¸H¼BÀH¬A°H P¤B¨A¬B°F¬A¨A¬A°H N¤H¨A¬B°F´A¸A¼BÀH a¬E°H¤B¨I¬B°H¤A¨A¬B°H H
-¬E°H¤D¨HG
-¬E°H¤D¨HC
-¬G°QL
-¤B¨A¬B°F´A¸H¼BÀH¬B°E    (
-  äæÿÿ    AƒN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           <  @<          (     8     D     R            L     X}           \}        õşÿoì            
-   ³                  x~     ˜                       €               ûÿÿo  şÿÿo€  ÿÿÿo   ğÿÿoÀ  úÿÿo                                           `}          6   F   V   f   v   †   –   ¦   ¶   Æ   Ö   æ   ö   !  !  &!  6!  F!  V!  f!  v!  †!  –!  ¦!  ¶!  Æ!  Ö!  æ!  ö!  "  "  &"  6"  F"  V"  f"  v"  †"  –"  ¦"  ¶"  Æ"  Ö"  æ"  ö"  #  #  &#  6#  F#  V#  f#  v#  †#  –#  ¦#  ¶#  Æ#  Ö#  æ#  ö#  $  $  &$  6$  F$  V$  f$  v$  †$  –$  ¦$  ¶$  Æ$  Ö$  æ$  ö$  %  %  &%  6%  F%  V%                              p%                      €  ëW  /usr/lib/debug/.dwz/i386-linux-gnu/e2fsprogs.debug ğˆí‘&˜í`ŠìsÄ§ßÏ†˜˜ 8705218bec84425cf867761d9593667185a71b.debug    ÄÉW .shstrtab .interp .note.gnu.build-id .note.ABI-tag .gnu.hash .dynsym .dynstr .gnu.version .gnu.version_r .rel.dyn .rel.plt .init .plt.got .text .fini .rodata .eh_frame_hdr .eh_frame .init_array .fini_array .dynamic .data .bss .gnu_debugaltlink .gnu_debuglink                                                  ”  ”                             ¨  ¨  $                  &         Ì  Ì                     4   öÿÿo   ì  ì                   >                            F             ³                 N   ÿÿÿo   À  À  À                [   şÿÿo   €  €                   j   	            €                s   	   B         ˜              |                                    w                 @                ‚         `%  `%                   ‹         p%  p%  ”&                 ‘         L  L                    —          P   P  '
-                 Ÿ         (Z  (Z  Œ                  ­         ´Z  ´Z  p
-                 ·         X}  Xm                   Ã         \}  \m                   Ï         `}  `m                 †         x~  xn  ˆ                Ø          €   p                    Ş         €  p                    ã              p  G                  õ              Tp  4                                ˆp                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       ELF              0  4   ˆA      4    (      4   4   4   `  `           ”  ”  ”                             <  <                    (  (            0   0   0  È  È           `>  `N  `N  ¨  ¬           h>  hN  hN               ¨  ¨  ¨  D   D         PåtdT3  T3  T3  d   d         Qåtd                          Råtd`>  `N  `N              /lib/ld-linux.so.2           GNU ­#p}ÍS›8«ä²®^˜         GNU                  !                 !   ­KãÀ                o             5                            ’             Ş              '             ã              Á                           G             M          "   „             b              ‹             %               \             .             °             ™             v             Ñ              ¸              ¨              a                           4                            N              }             v              ï              ¢               0        _ITM_deregisterTMCloneTable com_err __gmon_start__ _ITM_registerTMCloneTable et_ext2_error_table ext2fs_blocks_count ext2fs_free_blocks_count ext2fs_read_block_bitmap unix_io_manager ext2fs_test_generic_bmap ext2fs_close_free ext2fs_open ext2fs_check_mount_point add_error_table _IO_stdin_used optind getopt __libc_start_main ioctl __cxa_finalize exit __fprintf_chk open64 stdout optarg fwrite malloc stderr strtoull __sprintf_chk __errno_location __stack_chk_fail libext2fs.so.2 libcom_err.so.2 libc.so.6 GLIBC_2.3.4 GLIBC_2.1.3 GLIBC_2.4 GLIBC_2.0 GLIBC_2.34 GLIBC_2.1                                      ñ         ti	   û     si	        ii        ii        ´‘–   '     ii   2      `N     dN     ìO     P     ÔO    ØO    ÜO    àO    äO    èO    ğO    ôO    øO    üO    |O    €O    „O    ˆO    ŒO    O  	  ”O  
-  ˜O    œO     O    ¤O    ¨O    ¬O    °O    ´O    ¸O    ¼O    ÀO    ÄO    ÈO    ÌO    ĞO                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         SƒìèW  Ãg?  ‹ƒt   …ÀtÿĞƒÄ[Ãÿ³   ÿ£       ÿ£   h    éàÿÿÿÿ£   h   éĞÿÿÿÿ£   h   éÀÿÿÿÿ£   h   é°ÿÿÿÿ£   h    é ÿÿÿÿ£    h(   éÿÿÿÿ£$   h0   é€ÿÿÿÿ£(   h8   épÿÿÿÿ£,   h@   é`ÿÿÿÿ£0   hH   éPÿÿÿÿ£4   hP   é@ÿÿÿÿ£8   hX   é0ÿÿÿÿ£<   h`   é ÿÿÿÿ£@   hh   éÿÿÿÿ£D   hp   é ÿÿÿÿ£H   hx   éğşÿÿÿ£L   h€   éàşÿÿÿ£P   hˆ   éĞşÿÿÿ£T   h   éÀşÿÿÿ£X   h˜   é°şÿÿÿ£\   h    é şÿÿÿ£`   h¨   éşÿÿÿ£p   f        L$ƒäğÿqüU‰åWV½ şÿÿSè¥	  Ãµ=  QìÄ  ‹‹q‰…€şÿÿe¡   ‰Eä1ÀÇ…şÿÿ    ÿ³ˆ   è]ÿÿÿ‹¹I   ƒÄ‰½|şÿÿ‰…lşÿÿ1Àó«…”şÿÿ» ãÿÿ‰…pşÿÿ‹ƒŒ   ‰…xşÿÿëPv ƒøc…  ‹…xşÿÿƒìj ÿµpşÿÿÿ0è¯şÿÿ‹•”şÿÿƒÄ‰… şÿÿ€: …  Pÿ…Â…í  Áà
-‰… şÿÿƒìWVÿµ€şÿÿèSşÿÿƒÄƒøÿu›‹ƒl   ‹½€şÿÿ‹ 9ø„3  ‹<†ƒì…şÿÿ‰½<şÿÿP‹ƒ€   ÿ0j j h Wè‹ıÿÿƒÄ ‰…8şÿÿ…À…  ‹½şÿÿ¸   f‰Gh‹… şÿÿ‰½xşÿÿ…Àt	;G‚¨  ‹ƒx   ‹½xşÿÿÇ…˜şÿÿ    Ç…œşÿÿ    ‹0ƒ7ãÿÿ‰µTşÿÿÿwPjVèèıÿÿƒCãÿÿÿwPjVèÖıÿÿ‹µ|şÿÿ‹GƒÄ ‰òèó  ˜şÿÿ‰ò‰øèÔ	  …À…„  ‹G‰òèÒ  ƒìÿwèÇıÿÿ‰…˜şÿÿ‰•œşÿÿ‰<$è“ıÿÿƒÄ…À…R  ƒìÿwèíüÿÿ‹µ´şÿÿ‹¤şÿÿ‰…Hşÿÿ‰ğ‰•Lşÿÿ™…Hşÿÿ•Lşÿÿ1ÿ+°şÿÿ­ĞÓêöÁ EÂE×ƒÄ‰×‰…@şÿÿ	Ç‰•Dşÿÿ„ï  1Ò1À1É‰•Xşÿÿ‰•\şÿÿ1Ò‰…`şÿÿ‰•dşÿÿ‰lşÿÿ‰ñ´&    ‰È‹µHşÿÿ‹½Lşÿÿ‰pşÿÿ™…`şÿÿ‰•tşÿÿ•dşÿÿ9Æ×s$‹…Hşÿÿ‹•Lşÿÿ+…`şÿÿ•dşÿÿ‰…pşÿÿ‰•tşÿÿ‹…pşÿÿ‹½tşÿÿ	Ç„Š  ‹…Xşÿÿ‹½\şÿÿ	Ç…Š  ‹…xşÿÿ1Ò‰•dşÿÿ‹@‰•„şÿÿ‹@‰…`şÿÿ‰…€şÿÿÇ…hşÿÿ    ‹µ`şÿÿ‹½dşÿÿëAƒ…lşÿÿƒ…hşÿÿƒ…€şÿÿ‹pşÿÿƒ•„şÿÿ ‹…€şÿÿƒÆ‹•„şÿÿƒ× 9È‰Ğ…tşÿÿs`‹…xşÿÿ‰úƒì‹Hd‰ğ­ĞÓêöÁ t‰Ğ1ÒRP‹…xşÿÿÿp0è²ûÿÿƒÄ…Àt‹‹…lşÿÿ…Àt‹•lşÿÿ‹…|şÿÿèĞ  Ç…lşÿÿ    éoÿÿÿ‰µ`şÿÿ‹´şÿÿ‰½dşÿÿ‹…hşÿÿ9Áuƒ…¨şÿÿƒ…Xşÿÿ‹µ@şÿÿ‹…Xşÿÿƒ•\şÿÿ ‹½Dşÿÿ‹•\şÿÿ1Æ1×‰ğ	ø…Qşÿÿ‹lşÿÿ…É…?  v ‹µ˜şÿÿ‹½œşÿÿ‰µ€şÿÿ‰½„şÿÿß­€şÿÿ…ÿyØƒÜãÿÿİ€şÿÿİ…€şÿÿ‹…xşÿÿƒìİ•HşÿÿØ‹àãÿÿİpşÿÿÿpèQúÿÿƒÄ‰…€şÿÿ‰•„şÿÿ‹…„şÿÿß­€şÿÿ…ÀyØƒÜãÿÿİ€şÿÿİ…€şÿÿÜ½pşÿÿƒì‹…xşÿÿİ€şÿÿÿpèúÿÿİ…€şÿÿƒìİ$WVRPƒ\áÿÿPjÿµTşÿÿè_úÿÿ‹½°şÿÿ‹… şÿÿƒÄ0‰½pşÿÿ…À…p  ‹µ¬şÿÿ1ÿ…ö…  ƒì‰½¸şÿÿƒàáÿÿÿµÀşÿÿÿµ¼şÿÿW‹½TşÿÿPjWèúÿÿƒÄ ƒsãÿÿVPjWèôùÿÿƒ0âÿÿWj!jPèSùÿÿƒÄƒŠãÿÿPƒ’ãÿÿPƒãÿÿPƒ«ãÿÿPƒ½ãÿÿPjWèµùÿÿƒŞâÿÿ1ÒƒÄ ‰…xşÿÿƒÔãÿÿ‹µ8şÿÿ‰×‰…@şÿÿƒTâÿÿÇ…€şÿÿ
-   ‰…Pşÿÿë1´&    ‰Ïù   uƒ…€şÿÿ
-¿   ƒ…xşÿÿƒÆƒş „÷   ‹…pşÿÿ0‹…€şÿÿ)Á¸   Óà‰Á‹…|şÿÿ‹T°$…Òt¯‹…xşÿÿƒì‰•Xşÿÿ¾ ‰…lşÿÿPEÄQ‰`şÿÿÿµ@şÿÿj j‰…hşÿÿPè6ùÿÿƒÄ ƒş‹`şÿÿ‹•Xşÿÿtr‹…|şÿÿƒì‰XşÿÿÇ…dşÿÿ    ‹„°¤   ‰…`şÿÿß­`şÿÿØ‹àãÿÿÜµHşÿÿİ$PRÿµhşÿÿÿµlşÿÿWÿµPşÿÿjÿµTşÿÿèuøÿÿ‹XşÿÿƒÄ0é÷şÿÿ´&    ÇEÄmax ÆEÈ ëv ‹…<şÿÿ‹•şÿÿè  ‹Eäe+   …&  eğ1ÀY[^_]aüÃ‹½xşÿÿ‹•¼şÿÿ‹…Àşÿÿ‹O‹½¸şÿÿÁé
-¯Ñ¯ù‰•¼şÿÿ1Ò÷ö¯Á‰…Àşÿÿé³ıÿÿ1À‰…€şÿÿ‰…„şÿÿé‰ûÿÿ‹µ´şÿÿƒìV‰÷PƒŒáÿÿÁÿPjÿµTşÿÿè®÷ÿÿ‹…xşÿÿƒÄÿpè÷ÿÿ‹¤şÿÿğú‹½pşÿÿ)ù‹½¨şÿÿ­ĞÓêöÁ EÂ1Ò1É‰½€şÿÿ‰•„şÿÿß­€şÿÿ‰…€şÿÿØ‹àãÿÿ‰„şÿÿß­€şÿÿ‰<$Şùİ\$Pƒ°áÿÿPjÿµTşÿÿè.÷ÿÿƒÄ éäüÿÿR‹½xşÿÿ“XãÿÿRPÿwè_öÿÿ‹G‰úèÕ  Ç$   è™öÿÿ1ö‰µhşÿÿénûÿÿ‹…|şÿÿ‰Êè  é²ûÿÿ‹…lşÿÿè_  ƒìàÿÿÿ6P‹ƒh   jÿ0è·öÿÿ‹…lşÿÿè<  ‹…xşÿÿ‹½lşÿÿƒìÿ0ƒçâÿÿWP‹ƒh   jÿ0è„öÿÿƒÄ ‰øè
-  ƒáÿÿÿµlşÿÿP‹ƒh   jÿ0è^öÿÿÇ$   èòõÿÿ‹½lşÿÿƒãÿÿWP‹ƒh   jÿ0è5öÿÿ‰øè¾  PƒãÿÿPÿµ8şÿÿÿµ<şÿÿèeõÿÿÇ$   è©õÿÿèÔ  ff1í^‰áƒäğPTRè   Ã04  j j QVÿ³|   èéôÿÿô‹$Ãff‹$Ãffffffèà   Âû3  Š˜   ‚˜   9Èt‹‚d   …ÀtU‰åƒìQÿĞƒÄÉÃt& Ã´&    è    Â»3  U‰åSŠ˜   ‚˜   ƒì)È‰ÃÁèÁûØÑøt‹’„   …Òt
-ƒìPQÿÒƒÄ‹]üÉÃ´&    fU‰åSèWÿÿÿÃg3  ƒì€»˜    u'‹ƒp   …Àtƒìÿ³”   è]õÿÿƒÄè5ÿÿÿÆƒ˜   ‹]üÉÃ´&    fé[ÿÿÿ‹$ÃfffV‰ÖS‰Ã‰ĞÑètD1Òf‰ÑƒÂÑèu÷ƒÁ¸   9ÁOÈ‹ƒ@$°¤   9ss‰s;ss‰ss ƒC[^Ãv ¹   ëÏ´&    fSèšşÿÿÃª2  ƒìPƒ˜àÿÿP‹ƒh   jÿ0èJôÿÿÇ$   èŞóÿÿ´&    ´&    V‰ÆSèWşÿÿÃg2  ƒì D$‰T$PèğóÿÿƒÄ…ÀuƒÄ[^ÃR“ÌàÿÿRPVèDóÿÿƒÄëæ´&    ´&    UWV‰ÆSèşÿÿÃ2  ìL  ‰D$‰T$ ‰L$‰\$e¡   ‰„$<  1Àh   |$?WD$<PÿvèÓóÿÿƒÄ‰Æ…À…  ‹D$4ƒà‰D$,u)1À‰D$,‹„$<  e+   …c  ‹D$,ÄL  [^_]ÃPPj W‹\$èBòÿÿ‰D$8ƒÄ…Àˆç  ƒìhÀ  ‹\$è²òÿÿƒÄ‰Å…À„  ‰Ç¹0   ‰ğó«‹D$1ÉÇE   Ç…€   ÿÿÿÿÇ…ˆ   ÿÿÿÿÇ…Œ   ÿÿÿÿÇ…   ÿÿÿÿÇ…”   ÿÿÿÿÇ…˜   ÿÿÿÿÇ…œ   ÿÿÿÿÇ…„   ÿÿÿÿ‰‰H´&    ƒìUh;XÀÀÿt$4‹\$èêñÿÿƒÄ…ÀˆT  ‹]…Û„  1É‰l$$µÀ   ‰ß‰Ít& öFtR‹F‹Vƒğ	ĞuE‹D$1Ò‹@RPÿv$ÿv ‹\$èã  ƒÄ‰Á‰Ó‰Â‹D$ ‰L$‰\$èIıÿÿ‹D$‹L$‹\$XƒÅƒÆ@9ïu‰û‹l$$ƒÃÁãëöC ……   ‹‰E@‹C‰ED‹C‰EH‹C‰EL‹C‰EP‹C‰ET‹C‰EX‹C‰E\‹C ‰E`‹C$‰Ed‹C(‰Eh‹C,‰El‹C0‰Ep‹C4‰Et‹C8‰Ex‹C<‰E|éâşÿÿP‹\$ƒ|âÿÿPV‹D$$ÿpè¹ğÿÿƒÄéèıÿÿƒìU‹\$ètğÿÿƒÄéÙıÿÿ‹\$èñÿÿ“˜âÿÿURÿ0WèƒğÿÿƒÄé²ıÿÿ‹\$èâğÿÿR“ÊâÿÿRÿ0‹D$$ÿpè\ğÿÿ‰,$è$ğÿÿƒÄéƒıÿÿèÇ  ‹\$è®ğÿÿ“²âÿÿVRÿ0‹D$$ÿpè(ğÿÿƒÄéWıÿÿ1ÉÑèWVSt´&    ƒÁÑèuù‹2‰J…ötM‰ğ1ÛÑèt´&    ƒÃÑèuùÓî‰ZƒÂ$¹@   1À‰rğÇBôÿÿÿÿÇBü    ÇBø    ÇBè    ‰×ó«[^_Ã¾   »   Óşë¾ffUWVSƒì‹D$<‹l$0‹t$4‹\$8…Àu9ŞsQ1ÿ‰è‰ò÷ó‰úƒÄ[^_]Ã´&    9Æs1ÿ1À‰úƒÄ[^_]Ã¶    ½øƒ÷uH9ğr1À9İrŞ¸   ë×´&    ‰Ù…Ûu¸   1Ò÷ó‰Á1Ò‰ğ÷ñ‰Æ‰è‰÷÷ñ‰úƒÄ[^_]Ã´&    ‰ùº    )úÓà‰D$‰Ñ‰ØÓè‰Á‹D$	Á‰ğ‰L$‰ùÓã‰ÑÓè‰ù‰\$‰ëÓæ‰ÑÓë	ó‰Æ‰ò‰Ø÷t$‰Ö‰Ã÷d$9Ör‰ùÓå9Ås9Öt‰Ø1ÿé:ÿÿÿ´&    v Cÿ1ÿé&ÿÿÿfffSèZùÿÿÃj-  ƒìè\îÿÿSƒìèCùÿÿÃS-  ƒÄ[Ã                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             usage: %s [-c chunksize in kb] [-h] device_name
-    while closing the filesystem.
-  %s: chunk size must be a power of 2.
-   %s: chunksize must be greater than or equal to filesystem blocksize.
-   Total blocks: %llu
-Free blocks: %llu (%0.1f%%)
- 
-Chunksize: %lu bytes (%u blocks)
-  Total chunks: %lu
-Free chunks: %lu (%0.1f%%)
-   
-Min. free extent: %lu KB 
-Max. free extent: %lu KB
-Avg. free extent: %lu KB
-   
-HISTOGRAM OF FREE EXTENT SIZES:
-   %5lu%c...%7s  :  %12lu  %12lu  %6.2f%%
- while checking mount status while opening mount point while allocating memory while calling fsmap KMGTPEZY %s: bad chunk size '%s'
- c:h %s: missing device name.
- while opening filesystem Device: %s
- Blocksize: %u bytes
- while reading block bitmap Num. free extent: %lu
- Percent Free Blocks Free extents Extent Size Range %s :  %12s  %12s  %7s
- %5lu%c-   €_  ÈB;`      ÌÜÿÿ¨   <ŞÿÿÌ   LŞÿÿ   Üçÿÿ|   éÿÿà   léÿÿ  ¬éÿÿ0  üéÿÿt  íÿÿp  Œíÿÿè  ¬îÿÿT         zR |ˆ      Xçÿÿ,              zR |ˆ         Üÿÿp   FJtx ?;*2$"   @   hİÿÿ       $   T   $èÿÿW    A†CƒG
-ÃAÆD $   |   \èÿÿ2    AƒNAGHB    @   ¤   tèÿÿA    A†CƒN,I0H G
-AÃAÆAA$G(A,A0H    ø   è   €èÿÿ   A…A‡A†CƒQà dä Eè Eì Cğ Hà {
-AÃAÆAÇAÅAAä Aè Bì Ağ Pà Kì Eğ Là ‚ä Aè Eì Dğ Là Dä Aè Cì Cğ Là ¯ä Kè Aì Gğ Hà Hì Ağ Là Uä Aè Bì Ağ Hà Oä Gè Bì Gğ Pà Zä Aè Bì Gğ Hà   ,   ä  ”êÿÿ{    E‡A†Aƒc
-ÃAÆAÇAD     ¤ÛÿÿŒ	   D Iu Bu|uxGutLupE
-Á AÃAÆAÇAÅCAh   \  œêÿÿ   A…A‡A†AƒC0e
-AÃAÆAÇAÅHM
-AÃAÆAÇAÅGD
-AÃAÆAÇAÅH    È  Pëÿÿ    AƒN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               P        Ò     á     ñ           "     `N           dN        õşÿoì     ,       
-   <                  pO     °            Œ          p               ûÿÿo  şÿÿo¬  ÿÿÿo   ğÿÿoh  úÿÿo                                           hN          6  F  V  f  v  †  –  ¦  ¶  Æ  Ö  æ  ö      &  6  F  V  f  v  †                                                 P  /usr/lib/debug/.dwz/i386-linux-gnu/e2fsprogs.debug ğˆí‘&˜í`ŠìsÄ§ßÏ†˜˜ 231470087d0ecd539b381eab0f19e4b2ae5e98.debug    £tiÆ .shstrtab .interp .note.gnu.build-id .note.ABI-tag .gnu.hash .dynsym .dynstr .gnu.version .gnu.version_r .rel.dyn .rel.plt .init .plt.got .text .fini .rodata .eh_frame_hdr .eh_frame .init_array .fini_array .dynamic .data .bss .gnu_debugaltlink .gnu_debuglink                                                  ”  ”                             ¨  ¨  $                  &         Ì  Ì                     4   öÿÿo   ì  ì                   >                            F         ,  ,  <                 N   ÿÿÿo   h  h  D                [   şÿÿo   ¬  ¬  p                j   	          p                s   	   B   Œ  Œ  °               |                                  w               p                ‚                              ‹               t                 ‘         "  "                    —          0   0  T                 Ÿ         T3  T3  d                  ­         ¸3  ¸3                   ·         `N  `>                   Ã         dN  d>                   Ï         hN  h>                 †         pO  p?                   Ø          P   @                    Ş         P  @                    ã              @  G                  õ              P@  4                                „@                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           ELF              ç  4   #     4    (      4   4   4   `  `           ”  ”  ”                             ,‡  ,‡                    Hp Hp                ôÏ ôÏ          ˜æ ˜æ ˜æ ì:  ô=           Üè Üè Üè                ¨  ¨  ¨  D   D         Påtdô­ ô­ ô­ ì  ì        Qåtd                          Råtd˜æ ˜æ ˜æ h	  h	        /lib/ld-linux.so.2           GNU {Á7Ó‚H)ôI+ÿ>|ÇV         GNU               Å   y  @      P€B  @€` ‘q'€ @  c tP  6iI(ÈF   A !@ ÀÁ ˆµPˆ%Ô]èAÅ  @    @ È€! €”	‰ A0 À¤q *  d€`D" @  ‚ B# aD€$@„„‚AÉ°¬H  <0 -˜¡
-4€”@   Ò(€Æ@ƒıa Š@  T…$‚Dn!€':&  €1¢"ü—‚‰ˆ&@ä”È@›0  X    y  |                €  ƒ  „  …  ˆ  Š  Œ                              ‘          •  –  —      ˜  ™  ›          Ÿ     £  ¦      §  ¨  ©      ª  ¬      ¯  °      ±  ²  ´  ¸  ¹      ¼              ¾  ¿  Á  Â              Ã  Å  É      Ë      Í      Î  Ï  Ñ  Ò  Ö  ×  Ø  Ú  Û  İ  Ş      à  â  ã  å  æ  è  ê  î          ï      ò  ô  õ  ø  û          ü  ı  ş  ÿ                  	                                    !  "      &  '          *  ,      -  .      0  1  3  4      5  6  7  9  <  =  ?  @          B  C  D  F          J  K  M  Q  R  T          W      [      ^  `      a  e          g      i      l  m      n  o  p  r  s  âSÂ Ò|‡±¥]kŒH—â<XáÃ'2eÙµÃÖH¬j"S‡ÿÎ»SKNø]§3ÿŠ„ß¸d-İ0ÄÉ÷Uüy–Ôš÷(áÇåHeÊ£¼L¡¡'™ñ¦á›jrU4â ÂåRÕ‚İv#3‚Š¢çpÅ^ˆÑ†’É’Ï:ïyÅR4=é©t¥fÑo…¥[4_h+ÂhMjkÊó~xj	CÖ©ùâ¤ueGh•…o5©O\íçÔ/Lj¶.8Åğínc?Ä#^)Õ²¤ß].;ôN¶C#Ò/a¬nšTğL\DÖï¡ŞŞ®Ş¢š.:ıanÑ	FBoìiĞ«£1#½´„°#¦/èörÕ,iw4 aúı€õì¾•$n8ë­Lx…X‹w§^bIËZ÷lŸ Ù*Ç+1	 !7&¯Ófeñ)›ŠsÁÍõ)DŒàk°ıƒ‡^ÒDÃÍõ)›à0WÏü>¢êE§a´ŞëE§¤şØ6íE§íE§ònÈúïE§T-Nq/ôdæK#&[µê‰ª±5á­õ±TÂÇÕÎÆ˜.AÂE+*`“:—Ñ”?vkTwÓ—ÏäHwÜDš’z‡;¬®¢i)¾&Ã­–vBEÕì6nVwP€3bhÆ¼ön±Yèíì÷n±7²ÔX]`é¼ÉpüB¾ˆ$=Eì’İJiæ&c¾RrÉ;±<ngóƒ°®5³ï2j¼€ò‹l—WŞîšÅas;H Øõ¸\B…zW ¦f?ÇU4Ÿb¥+†Â‘%éa£w+AÓ\µ
-4:?½V‘V"Oô(÷±?BO60ÆŒ!?ĞÜ<rDè3bÛíMÕÄ~²B->¸»‡j}×Pqõ=	p¡º`&Õœ›O„`òK$i%6¡¦UséÌJÁ¼NÇ5&9okq¤ÆÅ«~?§ç}O¢ }­'ğş·":e6:bĞ!Á×k‚Õ¬KãÀ|t4¥[²ï‘ÿŒÃ¡ÏëíÃ¸Àô2÷Š{@ğã,°ŠƒVän ¢¤&Ó7FHä…èïì*¯ØqXCòÅe±Á<E¤ãí®ŒÛ^éœã4ºã’|kš|ç0É_ túª+…O£ éeÔ^¤0Š´¦=U’Â\æqÈ 3pO»‡ÊçAØ¦gÁ£¹ôßRqæÕ+ı3Ÿeg£
-È¸Œò2z™ªº©2)¿¯„Ê:øëtw&–#‘=Nœz\ZTC`÷r¬õsk?ñ‹Kß«H»DQ÷±Ô W®Ba,#ÁG**:F**:¢'êp=–ÂE                )                          Q             5                          e             Á             Â             Ë             Ğ             J             R             ¼             p             6
-             *             ö             ¦             ì             K                          ”             ]             ÿ             ©             	             ”             ø                            º             §             M             o             9             §             ¨             ª                          k                          ƒ                          _             N             J             '                          í                          ı             ­             b                                                    ğ             Û             Å              §             2             ø             ğ             Å             $             ‘             À             å             ÿ             Ä             C             è             8             £             R             Z             $             
-             {             z             è	             n	             º                          Ş             ç             ‹             .             a             ;             s                          ò             ö             X             ™             ì             C             Í             y             ø             9             Ó             Ú             K             R	             K             ‰             Ñ             ³             î                          Õ
-             á	             '             ®             %             Ô             7             y             ]             $             ı             ˆ                           å             Ÿ             &                          L             Œ             +          "   µ             à             :             ;	             –
-             í             ¡             Ä             ¶             Ä             |             a             ë             Ü              î             ×             Q             t             )             ı             ğ             u             n             l                          Ÿ             º             Æ                          Ê             Ë             ñ             î                          Å             D                                       {-             ™                          «                           Š             u             ®             ®             ¢             a             ¼             œ             a                          %               õ             Y             î             $             |             J             |             £             ¹                          í
-             "             c
-             ó                          Ì             ù                                       ş	                          Æ             ¤             ’                          Y             h             _             ™                          ¤             „             <             Ş             ü                          :             ;             œ             "             Õ             )                          r                          â             z
-             ”             c             ^             4              D             
-             ­             Ï             A             e                           ¶             ½             ó                           æ             *             t             ¼
-             ±             ¼                          Ş             M             1             ?             "             Ø             J                          k             —	             M                          ø             [             ³                                         e             t             ›             W             Ô             L             ”             Ï             b             B             ä                          Q             ‚              ‰                                       Ö                           £             »             î             Õ                          Z                          ˜             á             Á             ¬             Ê	                          6             ·             (             ¡             …             g             _             Ñ                          †                          µ             À             $	             Õ             ›             Ú	             A             ¹             ;             5             <             ®             v             Ï             ¨	             ó             P
-             í             ã             Y             B               „             â             Õ                          ‹             Ş             ä             3             :                          ¯             D             ›                           ‚             Q             „             f             6             \              	             e             ¡             ú             \             Œ             Y             4                          í             {             p                                       #             …                          w             J             Ö                          å  ğ      !  À›      ı,  0v C     Õ  Àî h     ~$  p      i&   2 w     A  0» 9    ,+  À• £    ÷-  ğŸ w     ¹.  ğö ˆ    b  °$ E     b"  € (     q!  P5     (  PÃ O     ¶*  °œ      ±"  0      ",   Ã t     >!  p± ×     •&  P· Ñ    ã+   è      †$  @û       _*  Àœ G     '  pî      Ï(  à1 =     €  €        `» ï     ™'  @ á     k,   ä |     Ñ!   •
-    &   Ã +       ÀÈ     N!  Ğç     E+  Ğ@ \     µ+  àÛ m     ,  `! $     C)  ğ›      !$  À” ÿ     §%  p— Å     Š!  €ù G     H  pT     p   0      à%   Š œ       @4 i     2#   ğ       (*   ~ o    ,  `ç 9     ‡(  €ë M     ñ'  Ş ä    ø  pÓ —     %  ĞÉ }     %.  °* )     f  û      ¢"  ‘ *     Ñ)  Ğó     {'  à›      .,  Ğ¡ 	     /   , ç     ø$  ğÊ â     *  €œ      ®  pĞ k     å  ğ2 Q     #(  † ^     ]+  0›      "  À3 K     ´  p¿     @'  P õ    E-  °é      ^    ;     8  P² ß    "  Ğø "     )   àæ ;     £+  ĞØ Z     ê*   ´ H    ”!  Pz R    ¨*  î "     ‚-   å *     l  Î b     n   2 L     R'  Ï g     Ø'   . v     ×+  Pö “     5-  PÜ -     O   ÿ  *     †,  P 	     ·"  @½ ì     ·  €n i     X&  Ğù      ï&   x î     R$  0œ      N%  àx i    †%  04      y+   Ê n    Š.  pœ      "  p€ 4    Õ  À {     Ë-     Á:    l.  y :    ¶#  €ş :    ,   ›      ¾-  pK ©	    ©#   U 	    £  Àe ©     X-  €a Ò    |  Àş  ]     æ!   Û m     à(  Õ –    &   ú ×     z-        æ  À!      b%  P¼ ì     ò)  À X
-    s  Ô u    -   × %    4#   ğ        Ü   ë ,      "   ú      À'  PG â    ü  €û      `   @ '    !%  Á      T(  Àw Ø     +  àÙ     ›-  À ô       àË ¨    Î  „!       z  ğÿ õ     *-  À 
-    4   û =     ê#   œ      $'         à-  @œ      ?#  €"     e!  Ğï        í ò          0    $  P$ _     £  €¹ ´     D   pê      ‘$  pÄ     Í#   œ      £.  À‘ Ì     c)  à* †     û  @‹ J     ó  Ÿ c     õ  €Ã <    #  pé 6       °… W         ’      %  0× p     ·(  `û      ò(  €c @     +  P3 c     ˆ,  `      |&  4      s%  ‹ «    ô   0 Ş    ş-  °’ 	    ,"  0A J     Ã#  0ù H     Ğ$  àĞ g     =%  `h ×    $!  À= P    ¸%  Á \    ¯-  à­ s     »  0 S    Ì,  @º H     Å  0ï X     8#  ç  ,     ÷+   % ò    ò%   ›      L(  pÀ P     š(  @v 2    q*  Ğz .    #  `›      6*  €ä      *  `®     e-  À­      °  P      Œ  pÂ         û ß     İ"  0¾ 1    º)  0Ù °     M*  €ø O     ‰+   ›      Æ&  àé ‰     Õ*  På N    ],  PÑ     â,  €v [    @,   Ñ    \   0· 0    ã$  @n 3     ®&  0- Ä     ä        Å(  ğõ T     j-  °­      Ó  À  	    ‘  pÛ m     Ä%        ².  à¡ n     Î  `g ı     T#  €A ì    ¹  p›      ñ"  @I 0    —  °›      H"  `¹      Æ   ç 6    ¯'  Ğ      (  „!       )  ğÉ ©     )  p+ †     d'  Ğ O    á)  Ğë E    ß   Ğ k         ù #     Ğ  Œ$       ¡  à¦  ¤@    €#  €* )       ï =        Pÿ  º     ö  €Å j    7$   ç 9     A(  àù      *&  p† F     ¥)  P½      Â,  PÊ ›     Ø-  ÀÀ P     ¦$  °      İ&  @ ü    o(  @›      Ø  ğù      Ê"   Ã Ë     E   # ª     Ç     ¯    §!  €. d     t"  €w 6     .  €ó ?     ˆ   Ÿ n     k$  º Ì     f#   ë      +'  €ã ü     <  @˜ s    !  €›      ²   Àó      ‰)  ğ, 5     M.  Ÿ X     '  p  G     7)  à %     $  pŸ      §,   æ ;     ¹$   œ        `œ      Á!  ğÂ "     F&  Àé µ     _ITM_deregisterTMCloneTable com_err __gmon_start__ error_message _ITM_registerTMCloneTable _et_list ext2fs_allocate_block_bitmap ext2fs_lookup ext2fs_get_next_inode_full ext2fs_block_alloc_stats2 ext2fs_iblk_sub_blocks ext2fs_read_inode_full ext2fs_inline_data_size ext2fs_iblk_set ext2fs_convert_subcluster_bitmap ext2fs_create_icount2 ext2fs_truncate_orphan_file ext2fs_block_iterate3 ext2fs_read_bb_FILE ext2fs_bg_has_super ext2fs_block_bitmap_loc ext2fs_open_inode_scan ext2fs_sync_device ext2fs_get_ea_inode_ref ext2fs_u32_list_iterate_begin ext2fs_calculate_summary_stats ext2fs_tdb_firstkey ext2fs_set_new_range_callback ext2fs_get_library_version ext2fs_get_rec_len ext2fs_map_cluster_block ext2fs_count_blocks ext2fs_read_inode et_ext2_error_table ext2fs_create_orphan_file ext2fs_icount_increment ext2fs_find_first_set_generic_bmap ext2fs_crc32c_le ext2fs_casefold_cmp ext2fs_free ext2fs_extent_get ext2fs_add_journal_inode3 ext2fs_read_bitmaps ext2fs_is_fast_symlink io_channel_cache_readahead ext2fs_tdb_fetch ext2fs_crc32_be ext2fs_check_encoded_name test_io_manager ext2fs_xattr_get ext2fs_get_free_blocks2 ext2fs_u32_list_iterate ext2fs_inode_has_valid_blocks2 ext2fs_extent_delete ext2fs_u32_list_add ext2fs_xattrs_read ext2fs_dirent_has_tail ext2fs_file_read ext2fs_tdb_error ext2fs_read_ind_block ext2fs_set_alloc_block_callback ext2fs_u32_list_test ext2fs_set_block_alloc_stats_range_callback ext2fs_inode_table_loc ext2fs_write_ext_attr3 ext2fs_inline_data_get ext2fs_get_pathname ext2fs_badblocks_list_free ext2fs_bmap2 ext2fs_do_orphan_file_block_csum ext2fs_new_range ext2fs_bg_flags_set ext2fs_mark_generic_bitmap ext2fs_find_first_zero_generic_bmap ext2fs_inode_alloc_stats ext2fs_set_dir_block2 ext2fs_u32_list_create ext2fs_create_resize_inode ext2fs_test_block_bitmap_range2 ext2fs_inode_scan_flags ext2fs_extent_get_info io_channel_read_blk64 ext2fs_file_acl_block_set ext2fs_iblk_add_blocks ext2fs_free_blocks_count_set ext2fs_rb_erase ext2fs_inline_data_set ext2fs_blocks_count ext2fs_free_icount ext2fs_block_iterate ext2fs_dir_iterate ext2fs_flush ext2fs_file_llseek ext2fs_bg_flags_test ext2fs_group_desc_csum ext2fs_group_first_block2 ext2fs_free_blocks_count ext2fs_free_inode_bitmap ext2fs_extent_open2 ext2fs_unmark_block_bitmap_range2 ext2fs_read_block_bitmap ext2fs_get_num_dirs ext2fs_xattrs_close ext2fs_dblist_iterate2 ext2fs_dblist_iterate3 ext2fs_bg_free_inodes_count ext2fs_tdb_store ext2fs_write_dir_block4 ext2fs_mmp_clear ext2fs_ext_attr_hash_entry_signed undo_io_manager ext2fs_unlink ext2fs_bg_flags_clear ext2fs_inode_bitmap_loc_set ext2fs_ext_attr_hash_entry3 ext2fs_dblist_dir_iterate ext2fs_extent_open ext2fs_update_bb_inode ext2fs_parse_version_string ext2fs_set_block_alloc_stats_callback ext2fs_free_block_bitmap ext2fs_write_inode_full ext2fs_fudge_block_bitmap_end2 ext2fs_fudge_inode_bitmap_end ext2fs_bg_free_inodes_count_set set_undo_io_backing_manager ext2fs_reserve_super_and_bgd ext2fs_journal_sb_start ext2fs_file_acl_block ext2fs_tdb_open ext2fs_set_rec_len ext2fs_get_generic_bmap_end ext2fs_extent_goto ext2fs_extent_fix_parents ext2fs_xattrs_read_inode ext2fs_read_bb_inode ext2fs_set_bitmap_padding ext2fs_block_bitmap_loc_set unix_io_manager ext2fs_xattrs_open ext2fs_bg_free_blocks_count_set ext2fs_file_open ext2fs_open2 ext2fs_icount_fetch ext2fs_group_desc_csum_set ext2fs_inode_size_set ext2fs_file_close ext2fs_default_orphan_file_blocks ext2fs_test_generic_bmap ext2fs_new_block2 test_io_backing_manager ext2fs_group_last_block2 ext2fs_dblist_sort2 ext2fs_read_ext_attr3 ext2fs_get_inode_bitmap_range2 ext2fs_orphan_file_block_csum_verify ext2fs_super_and_bgd_loc2 ext2fs_unmark_generic_bmap ext2fs_superblock_csum_set ext2fs_write_bitmaps ext2fs_dblist_count2 ext2fs_test_generic_bitmap ext2fs_clear_inode_bitmap ext2fs_create_icount_tdb ext2fs_get_device_size2 ext2fs_extent_replace ext2fs_get_stat_i_blocks ext2fs_mark_generic_bmap ext2fs_close_free ext2fs_allocate_subcluster_bitmap ext2fs_icount_decrement ext2fs_new_dir_block ext2fs_allocate_inode_bitmap ext2fs_extent_insert ext2fs_check_if_mounted ext2fs_mmp_read ext2fs_write_new_inode ext2fs_bg_itable_unused_set ext2fs_find_inode_goal ext2fs_dirhash2 ext2fs_inode_alloc_stats2 ext2fs_new_inode ext2fs_inode_i_blocks ext2fs_write_inode_bitmap ext2fs_inode_table_loc_set set_undo_io_backup_file ext2fs_init_dblist io_channel_write_blk64 ext2fs_bg_free_blocks_count ext2fs_read_dir_block4 ext2fs_file_write ext2fs_set_gdt_csum ext2fs_open ext2fs_link ext2fs_inode_csum_set ext2fs_tdb_errorstr ext2fs_get_journal_params ext2fs_initialize_dirent_tail ext2fs_get_block_bitmap_range2 ext2fs_inode_bitmap_loc ext2fs_group_desc_csum_verify ext2fs_ext_attr_hash_entry ext2fs_inode_data_blocks2 ext2fs_open_file io_channel_discard ext2fs_block_bitmap_csum_verify ext2fs_add_dir_block2 ext2fs_mark_block_bitmap_range2 ext2fs_check_directory ext2fs_u32_list_free ext2fs_write_block_bitmap ext2fs_file_get_lsize ext2fs_icount_store ext2fs_free_dblist ext2fs_get_generic_bmap_start ext2fs_tdb_close ext2fs_extent_free ext2fs_inode_bitmap_csum_verify ext2fs_bg_itable_unused ext2fs_bg_checksum ext2fs_copy_bitmap ext2fs_r_blocks_count ext2fs_check_desc ext2fs_expand_dir ext2fs_rb_insert_color ext2fs_zero_blocks2 ext2fs_tdb_nextkey ext2fs_punch ext2fs_set_inode_callback ext2fs_extent_header_verify ext2fs_decode_extent ext2fs_u32_list_count ext2fs_bg_used_dirs_count ext2fs_mmp_update ext2fs_adjust_ea_refcount3 ext2fs_bg_used_dirs_count_set ext2fs_update_dynamic_rev ext2fs_mmp_stop ext2fs_set_ea_inode_ref ext2fs_max_extent_depth ext2fs_u32_list_iterate_end ext2fs_bitcount ext2fs_close_inode_scan ext2fs_superblock_csum_verify ext2fs_init_csum_seed ext2fs_write_inode ext2fs_test_inode_bitmap_range ext2fs_fstat set_com_err_gettext add_error_table remove_error_table blkid_probe_lookup_value blkid_probe_enable_partitions blkid_put_cache blkid_get_tag_value blkid_get_devname blkid_new_probe_from_filename blkid_probe_enable_superblocks blkid_get_cache blkid_do_fullprobe blkid_free_probe blkid_devno_to_devname uuid_is_null uuid_unparse uuid_generate e2p_feature2string e2p_uuid2str _IO_stdin_used sigaction memmove strchr __ctype_toupper_loc __longjmp_chk optind qsort setvbuf fclose __snprintf_chk bindtextdomain getopt __isoc99_fscanf __printf_chk fopen64 __libc_start_main strcmp _setjmp perror strerror mkstemp64 __xpg_basename strncmp pipe strcpy popen getuid fgets access strncpy strtoul getenv opendir __cxa_finalize tcgetattr realloc fork strrchr exit strtod strtol tcsetattr __fprintf_chk backtrace fputc putenv umask fputs strdup localtime_r gethostname strlen sysconf gmtime_r stdout asctime tzset feof strnlen optarg setlocale dcngettext uname memset mallinfo2 isatty fwrite readdir64 __vfprintf_chk memcmp dcgettext stderr strtoull sleep qsort_r stat64 __ctype_b_loc closedir fflush getpwuid_r fdopen sbrk memcpy localtime __sprintf_chk getrusage daemon backtrace_symbols_fd gettimeofday strcasecmp pclose __errno_location __isoc99_sscanf calloc getpid __stack_chk_fail libext2fs.so.2 libcom_err.so.2 libblkid.so.1 libuuid.so.1 libe2p.so.2 libc.so.6 jbd2_clear_feature_revoke ll_rw_block e2fsck_read_inode_full quota_file_create jbd2_set_feature_csum3 print_resource_track dnode_create e2fsck_fix_ext3_journal_hint kmalloc_array get_empty_dquot e2fsck_clear_progbar e2fsck_allocate_block_bitmap e2fsck_write_inode_full e2fsck_add_dx_dir dict_isempty kmem_cache_free ask_yn dnode_get find_encryption_policy qtree_scan_dquots jbd2_journal_init_revoke e2fsck_rehash_directories region_free ea_refcount_fetch hash_64 e2fsck_use_inode_shortcuts sigcatcher_setup profile_iterator get_latch_flags initialize_prof_error_table_r e2fsck_intercept_block_allocations clear_problem_context quotafile_ops_2 check_plausibility e2fsck_simple_progress dnode_getkey fs_proc_check ea_refcount_intr_next jbd2_clear_feature_64bit tid_gt e2fsck_guess_readahead _edata set_latch_flags ea_refcount_increment quota_set_sb_inum profile_get_integer jbd2_has_feature_64bit profile_init jbd2_journal_skip_recovery e2fsck_get_lost_and_found end_problem_latch e2fsck_allocate_memory profile_iterator_create quota_init_context e2fsck_readahead_dblist e2fsck_global_ctx ext2_file_type dict_last e2fsck_allocate_context e2fsck_dir_info_set_dotdot e2fsck_free_dx_dir_info profile_set_default jbd2_journal_get_num_fc_blks check_resize_inode quota_data_inodes dict_set_cmp_context e2fsck_reset_context e2fsck_dx_dir_info_iter e2fsck_hide_quota jbd2_has_feature_async_commit e2fsck_adjust_inode_count profile_release e2fsck_pass1_dupblocks fix_problem check_backup_super_block dict_prev e2fsck_clear_inode jbd2_journal_clear_revoke quota_type2name print_e2fsck_message e2fsck_allocate_inode_bitmap ea_refcount_store dict_first dict_isfull e2fsck_dir_will_be_rehashed profile_set_syntax_err_cb kmem_cache_create e2fsck_ino_will_be_rebuilt add_encrypted_file quota_data_add kfree profile_get_double update_grace_times profile_get_boolean e2fsck_reconnect_file jbd2_set_feature_revoke qtree_entry_unused __data_start jbd2_journal_recover e2fsck_rehash_dir e2fsck_get_num_dx_dirinfo jbd2_journal_destroy_revoke_record_cache e2fsck_pass4 e2fsck_pass2 dict_next jbd2_set_feature_fast_commit jbd2_has_feature_csum2 jbd2_journal_bmap region_create quota_read_all_dquots e2fsck_dir_info_get_parent jbd2_clear_feature_csum2 profile_get_string tid_geq dnode_init quota_inode_truncate kmem_cache_destroy jbd2_set_feature_csum2 e2fsck_write_inode e2fsck_can_readahead init_resource_track e2fsck_write_bitmaps initialize_prof_error_table e2fsck_readahead e2fsck_setup_icount profile_get_uint quota_remove_inode ea_refcount_intr_begin write_all parse_quota_opts fatal_error jbd2_journal_has_csum_v2or3 quota_file_exists jbd2_has_feature_checksum dict_contains quota_type2inum destroy_encrypted_file_info qtree_write_dquot dict_allow_dupes ea_refcount_create ext2fs_get_refcount_size e2fsck_move_ext3_journal jbd2_journal_set_revoke e2fsck_get_dx_dir_info quota_write_inode e2fsck_read_extents ehandler_operation sync_blockdev _fp_hw e2fsck_free_dir_info check_super_block e2fsck_read_inode check_init_orphan_file jbd2_set_feature_async_commit quota_release_context kmem_cache_alloc e2fsck_expand_directory jbd2_journal_test_revoke e2fsck_add_dir_info __bss_start quota_get_qf_name destroy_encryption_policy_map dict_count log_out e2fsck_rewrite_extent_tree jbd2_has_feature_revoke qtree_delete_dquot e2fsck_rebuild_extents_later dnode_destroy dict_init ea_refcount_free check_for_modules set_up_logging quota_file_close jbd2_journal_init_revoke_table_cache jbd2_chksum jbd2_clear_feature_async_commit jbd2_journal_init_revoke_record_cache jbd2_journal_destroy_revoke read_bad_blocks_file e2fsck_set_bitmap_type dict_free_nodes qtree_read_dquot e2fsck_process_bad_inode jbd2_has_feature_fast_commit e2fsck_pass1e e2fsck_get_num_dirinfo dict_alloc_insert journal_tag_bytes e2fsck_check_rebuild_extents e2fsck_check_ext3_journal ehandler_init jbd2_clear_feature_fast_commit e2fsck_dir_info_iter e2fsck_run_ext3_journal e2fsck_read_bitmaps ea_refcount_decrement quota_compare_and_update e2fsck_rehash_dir_later jbd2_clear_feature_checksum quota_file_open jbd2_set_feature_checksum e2fsck_mmp_update e2fsck_allocate_subcluster_bitmap dict_lookup et_prof_error_table region_allocate e2fsck_dir_info_get_dotdot string_copy mark_buffer_dirty e2fsck_validate_quota_inodes get_backup_sb e2fsck_dir_info_iter_begin __hash_32 jbd2_set_feature_64bit e2fsck_dir_info_set_parent preenhalt profile_iterator_free e2fsck_pass1_check_symlink e2fsck_pass1_check_device_inode dump_mmp_msg e2fsck_run get_memory_size qtree_dqstr_in_blk e2fsck_pass5 mark_buffer_uptodate kmalloc e2fsck_dir_info_iter_end e2fsck_free_context wait_on_buffer e2fsck_pass3 e2fsck_pass1 log_err jbd2_has_feature_csum3 getblk quota_compute_usage dict_set_allocator jbd2_journal_destroy_revoke_table_cache jbd2_descriptor_block_csum_set e2fsck_should_rebuild_extents jbd2_clear_feature_csum3 quota_data_sub brelse dict_insert BLKID_1.0 BLKID_2.17 BLKID_2.15 UUID_1.0 GLIBC_2.1.2 GLIBC_2.11 GLIBC_2.8 GLIBC_2.2 GLIBC_2.1.3 GLIBC_2.4 GLIBC_2.7 GLIBC_2.34 GLIBC_2.1 GLIBC_2.0 GLIBC_2.3.4 GLIBC_2.3 GLIBC_2.33                                  	  
-                                                                                                                                                                                             
-                                                   	                                                                                                                                                                                                                                                                                                                                                                         ˆ     @   eÚ   Å.     ·A¦   Ï.     µA¦  	 Ú.        –         °'Ú	   å.        ¯         ri	   î.     ‘‘–   ú.     ii   /     ii   /     si	   /     ii   %/     ii  
- //     ´‘–   9/     ii   D/     ii   N/     ti	   X/     ii   d/     ³‘–   n/      ˜æ    œæ     æ    ¤æ    ¨æ    ¬æ    Àæ    Äæ    Èæ    Ìæ    Ğæ    Ôæ    Øæ    Üæ    àæ    äæ    èæ    ìæ    ğæ    ôæ    øæ    üæ     ç    ç    ç    ç    ç    ç    ç     ç    $ç    (ç    ,ç    0ç    4ç    8ç    <ç    @ç    Dç    Hç    Lç    Pç    Tç    Xç    \ç    `ç    dç    hç    lç    pç    tç    xç    €ç    „ç    ˆç    Œç    ç    ”ç    ˜ç    œç     ç    ¤ç    ¨ç    ¬ç    °ç    ´ç    ¸ç    ¼ç    Àç    Èç    Ìç    Ğç    Ôç    Øç    Üç     è     è    $è    (è    ,è    0è    4è    8è    <è    @è    Dè    Hè    Lè    Pè    Tè    Xè    \è    `è    dè    hè    lè    pè    tè    xè    |è    €è    „è    ˆè    Œè    è    ”è    ˜è     è    ¤è    ¨è    ¬è    °è    ´è    ¸è    ¼è    Àè    Äè    Èè    Ìè    Ğè    Ôè    Ìï    ğ    ğ    äğ     ñ    ñ    8ñ    Tñ    pñ    Œñ    ¨ñ    Äñ    àñ    üñ    ò    4ò    Pò    lò    ˆò    ¤ò    Àò    Üò    øò    ó    0ó    Ló    hó    „ó     ó    ¼ó    Øó    ôó    ô    ,ô    Hô    dô    €ô    œô    ¸ô    Ôô    ğô    õ    (õ    Dõ    `õ    |õ    ˜õ    ´õ    Ğõ    ìõ    ö    $ö    @ö    \ö    xö    ”ö    °ö    Ìö    èö    ÷     ÷    <÷    X÷    t÷    ÷    ¬÷    È÷    ä÷     ø    ø    8ø    Tø    pø    Œø    ¨ø    Äø    àø    üø    ù    4ù    Pù    lù    ˆù    ¤ù    Àù    Üù    øù    ú    0ú    Lú    hú    „ú     ú    ¼ú    Øú    ôú    û    ,û    Hû    dû    €û    œû    ¸û    Ôû    ğû    ü    (ü    Dü    `ü    |ü    ˜ü    ´ü    Ğü    ìü    ı    $ı    @ı    \ı    xı    ”ı    °ı    Ìı    èı    ş     ş    <ş    Xş    tş    ş    ¬ş    Èş    äş     ÿ    ÿ    8ÿ    Tÿ    pÿ    Œÿ    ¨ÿ    Äÿ    àÿ    üÿ         4     P     l     ˆ     ¤     À     Ü     ø         0    L    h    „         ¼    Ø    ô        ,    H    d    €    œ    ¸    Ô    ğ        (    D    `    |    ˜    ´    Ğ    ì        $    @    \    x    ”    °    Ì    è             <    X    t        ¬    È    ä             8    T    p    Œ    ¨    Ä    à    ü        4    P    l    ˆ    ¤    À    Ü    ø        0    L    h    „         ¼    Ø    ô    	    ,	    H	    d	    €	    œ	    ¸	    Ô	    ğ	    
-    (
-    D
-    `
-    |
-    ˜
-    ´
-    Ğ
-    ì
-        $    @    \    x    ”    °    Ì    è             <    X    t        ¬    È    ä             8    T    p    Œ    ¨    Ä    à    ü        4    P    l    ˆ    ¤    À    Ü    ø        0    L    h    „         ¼    Ø    ô        ,    H    d    €    œ    ¸    Ô    ğ        (    D    `    |    ˜    ´    Ğ    ì        $    @    \    x    ”    °    Ì    è             <    X    t        ¬    È    ä             8    T    p    Œ    ¨    Ä    à    ü        4    P    l    ˆ    ¤    À    Ü    ø        0    L    h    „         ¼    Ø    ô        ,    H    d    €    œ    ¸    Ô    ğ        (    D    `    |    ˜    ´    Ğ    ì        $    @    \    x    ”    °    Ì    è             <    X    t        ¬    È    ä             8    T    p    Œ    ¨    Ä    à    ü        4    P    l    ˆ    ¤    À    Ü    ø        0    L    h    „         à    ä    è    ì    ğ    ô    ø    ü                                          $    (    ,    0    4    8    <    @    D    H    L    P    T    X    \    „    Œ    ”    œ    ¤    ¬    Ä    Ì    Ô    ä    ì                    $    ,    4    <    d    l    t    |    „    Œ    ”    œ    ¤    ¬    ´    Ä    Ì    Ô    Ü    ä    ì    ô    ü         $     ,     4     <     D     L     T     \     d     l     t     |     „     Œ     ”     œ     ¤     ¬     ´     ¼     Ä     Ì     Ô     Ü     ä     ì     ô     ü     !    !    !    !    $!    @!    D!    H!    L!    P!    T!    `!    d!    h!    p!    t!    x!    |!    €!    ¬ï   °ï '  ´ï W  ¸ï ƒ  ¼ï –  Àï ¹  Äï À  Èï ÿ  Ğï ' Ôï . Øï 9 Üï O àï Q äï ] èï c ê   ê   ê   ê   ê   ê    ê   $ê   (ê 	  ,ê 
-  0ê   4ê   8ê   <ê   @ê   Dê   Hê   Lê   Pê   Tê   Xê   \ê   `ê   dê   hê   lê   pê   tê   xê   |ê   €ê    „ê !  ˆê "  Œê #  ê $  ”ê %  ˜ê &  œê (   ê )  ¤ê *  ¨ê +  ¬ê ,  °ê -  ´ê .  ¸ê /  ¼ê 0  Àê 1  Äê 2  Èê 3  Ìê 4  Ğê 5  Ôê 6  Øê 7  Üê 8  àê 9  äê :  èê ;  ìê <  ğê =  ôê >  øê ?  üê @   ë A  ë B  ë C  ë D  ë E  ë F  ë G  ë H   ë I  $ë J  (ë K  ,ë L  0ë M  4ë N  8ë O  <ë P  @ë Q  Dë R  Hë S  Lë T  Pë U  Të V  Xë X  \ë Y  `ë Z  dë [  hë \  lë ]  pë ^  të _  xë `  |ë a  €ë b  „ë c  ˆë d  Œë e  ë f  ”ë g  ˜ë h  œë i   ë j  ¤ë k  ¨ë l  ¬ë m  °ë n  ´ë o  ¸ë p  ¼ë q  Àë r  Äë s  Èë t  Ìë u  Ğë v  Ôë w  Øë x  Üë y  àë z  äë {  èë |  ìë }  ğë ~  ôë   øë €  üë    ì ‚  ì „  ì …  ì †  ì ‡  ì ˆ  ì ‰  ì Š   ì ‹  $ì Œ  (ì   ,ì   0ì   4ì   8ì ‘  <ì ’  @ì “  Dì ”  Hì •  Lì —  Pì ˜  Tì ™  Xì š  \ì ›  `ì œ  dì   hì   lì Ÿ  pì    tì ¡  xì ¢  |ì £  €ì ¤  „ì ¥  ˆì ¦  Œì §  ì ¨  ”ì ©  ˜ì ª  œì «   ì ¬  ¤ì ­  ¨ì ®  ¬ì ¯  °ì °  ´ì ±  ¸ì ²  ¼ì ³  Àì ´  Äì µ  Èì ¶  Ìì ·  Ğì ¸  Ôì º  Øì »  Üì ¼  àì ½  äì ¾  èì ¿  ìì Á  ğì Â  ôì Ã  øì Ä  üì Å   í Æ  í Ç  í È  í É  í Ê  í Ë  í Ì  í Í   í Î  $í Ï  (í Ğ  ,í Ñ  0í Ò  4í Ó  8í Ô  <í Õ  @í Ö  Dí ×  Hí Ø  Lí Ù  Pí Ú  Tí Û  Xí Ü  \í İ  `í Ş  dí ß  hí à  lí á  pí â  tí ã  xí ä  |í å  €í æ  „í ç  ˆí è  Œí é  í ê  ”í ë  ˜í ì  œí í   í î  ¤í ï  ¨í ğ  ¬í ñ  °í ò  ´í ó  ¸í ô  ¼í õ  Àí ö  Äí ÷  Èí ø  Ìí ù  Ğí ú  Ôí û  Øí ü  Üí ı  àí ş  äí   èí  ìí  ğí  ôí  øí  üí   î  î  î 	 î 
- î  î  î  î   î  $î  (î  ,î  0î  4î  8î  <î  @î  Dî  Hî  Lî  Pî  Tî  Xî  \î  `î  dî   hî ! lî " pî # tî $ xî % |î & €î ( „î ) ˆî * Œî + î , ”î - ˜î / œî 0  î 1 ¤î 2 ¨î 3 ¬î 4 °î 5 ´î 6 ¸î 7 ¼î 8 Àî : Äî ; Èî < Ìî = Ğî > Ôî ? Øî @ Üî A àî B äî C èî D ìî E ğî F ôî G øî H üî I  ï J ï K ï L ï M ï N ï P ï R ï S  ï T $ï U (ï V ,ï W 0ï X 4ï Y 8ï Z <ï [ @ï \ Dï ^ Hï _ Lï ` Pï a Tï b Xï d \ï e `ï f dï g hï h lï i pï j tï k xï l |ï m €ï n „ï o ˆï p Œï q ï r ”ï s ˜ï t œï u  ï v ¤ï w ¨ï x                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     Sƒìè·W  ÃóY ‹ƒÄ  …ÀtÿĞƒÄ[Ãÿ³   ÿ£       ÿ£   h    éàÿÿÿÿ£   h   éĞÿÿÿÿ£   h   éÀÿÿÿÿ£   h   é°ÿÿÿÿ£   h    é ÿÿÿÿ£    h(   éÿÿÿÿ£$   h0   é€ÿÿÿÿ£(   h8   épÿÿÿÿ£,   h@   é`ÿÿÿÿ£0   hH   éPÿÿÿÿ£4   hP   é@ÿÿÿÿ£8   hX   é0ÿÿÿÿ£<   h`   é ÿÿÿÿ£@   hh   éÿÿÿÿ£D   hp   é ÿÿÿÿ£H   hx   éğşÿÿÿ£L   h€   éàşÿÿÿ£P   hˆ   éĞşÿÿÿ£T   h   éÀşÿÿÿ£X   h˜   é°şÿÿÿ£\   h    é şÿÿÿ£`   h¨   éşÿÿÿ£d   h°   é€şÿÿÿ£h   h¸   épşÿÿÿ£l   hÀ   é`şÿÿÿ£p   hÈ   éPşÿÿÿ£t   hĞ   é@şÿÿÿ£x   hØ   é0şÿÿÿ£|   hà   é şÿÿÿ£€   hè   éşÿÿÿ£„   hğ   é şÿÿÿ£ˆ   hø   éğıÿÿÿ£Œ   h   éàıÿÿÿ£   h  éĞıÿÿÿ£”   h  éÀıÿÿÿ£˜   h  é°ıÿÿÿ£œ   h   é ıÿÿÿ£    h(  éıÿÿÿ£¤   h0  é€ıÿÿÿ£¨   h8  épıÿÿÿ£¬   h@  é`ıÿÿÿ£°   hH  éPıÿÿÿ£´   hP  é@ıÿÿÿ£¸   hX  é0ıÿÿÿ£¼   h`  é ıÿÿÿ£À   hh  éıÿÿÿ£Ä   hp  é ıÿÿÿ£È   hx  éğüÿÿÿ£Ì   h€  éàüÿÿÿ£Ğ   hˆ  éĞüÿÿÿ£Ô   h  éÀüÿÿÿ£Ø   h˜  é°üÿÿÿ£Ü   h   é üÿÿÿ£à   h¨  éüÿÿÿ£ä   h°  é€üÿÿÿ£è   h¸  épüÿÿÿ£ì   hÀ  é`üÿÿÿ£ğ   hÈ  éPüÿÿÿ£ô   hĞ  é@üÿÿÿ£ø   hØ  é0üÿÿÿ£ü   hà  é üÿÿÿ£   hè  éüÿÿÿ£  hğ  é üÿÿÿ£  hø  éğûÿÿÿ£  h   éàûÿÿÿ£  h  éĞûÿÿÿ£  h  éÀûÿÿÿ£  h  é°ûÿÿÿ£  h   é ûÿÿÿ£   h(  éûÿÿÿ£$  h0  é€ûÿÿÿ£(  h8  épûÿÿÿ£,  h@  é`ûÿÿÿ£0  hH  éPûÿÿÿ£4  hP  é@ûÿÿÿ£8  hX  é0ûÿÿÿ£<  h`  é ûÿÿÿ£@  hh  éûÿÿÿ£D  hp  é ûÿÿÿ£H  hx  éğúÿÿÿ£L  h€  éàúÿÿÿ£P  hˆ  éĞúÿÿÿ£T  h  éÀúÿÿÿ£X  h˜  é°úÿÿÿ£\  h   é úÿÿÿ£`  h¨  éúÿÿÿ£d  h°  é€úÿÿÿ£h  h¸  épúÿÿÿ£l  hÀ  é`úÿÿÿ£p  hÈ  éPúÿÿÿ£t  hĞ  é@úÿÿÿ£x  hØ  é0úÿÿÿ£|  hà  é úÿÿÿ£€  hè  éúÿÿÿ£„  hğ  é úÿÿÿ£ˆ  hø  éğùÿÿÿ£Œ  h   éàùÿÿÿ£  h  éĞùÿÿÿ£”  h  éÀùÿÿÿ£˜  h  é°ùÿÿÿ£œ  h   é ùÿÿÿ£   h(  éùÿÿÿ£¤  h0  é€ùÿÿÿ£¨  h8  épùÿÿÿ£¬  h@  é`ùÿÿÿ£°  hH  éPùÿÿÿ£´  hP  é@ùÿÿÿ£¸  hX  é0ùÿÿÿ£¼  h`  é ùÿÿÿ£À  hh  éùÿÿÿ£Ä  hp  é ùÿÿÿ£È  hx  éğøÿÿÿ£Ì  h€  éàøÿÿÿ£Ğ  hˆ  éĞøÿÿÿ£Ô  h  éÀøÿÿÿ£Ø  h˜  é°øÿÿÿ£Ü  h   é øÿÿÿ£à  h¨  éøÿÿÿ£ä  h°  é€øÿÿÿ£è  h¸  épøÿÿÿ£ì  hÀ  é`øÿÿÿ£ğ  hÈ  éPøÿÿÿ£ô  hĞ  é@øÿÿÿ£ø  hØ  é0øÿÿÿ£ü  hà  é øÿÿÿ£   hè  éøÿÿÿ£  hğ  é øÿÿÿ£  hø  éğ÷ÿÿÿ£  h   éà÷ÿÿÿ£  h  éĞ÷ÿÿÿ£  h  éÀ÷ÿÿÿ£  h  é°÷ÿÿÿ£  h   é ÷ÿÿÿ£   h(  é÷ÿÿÿ£$  h0  é€÷ÿÿÿ£(  h8  ép÷ÿÿÿ£,  h@  é`÷ÿÿÿ£0  hH  éP÷ÿÿÿ£4  hP  é@÷ÿÿÿ£8  hX  é0÷ÿÿÿ£<  h`  é ÷ÿÿÿ£@  hh  é÷ÿÿÿ£D  hp  é ÷ÿÿÿ£H  hx  éğöÿÿÿ£L  h€  éàöÿÿÿ£P  hˆ  éĞöÿÿÿ£T  h  éÀöÿÿÿ£X  h˜  é°öÿÿÿ£\  h   é öÿÿÿ£`  h¨  éöÿÿÿ£d  h°  é€öÿÿÿ£h  h¸  épöÿÿÿ£l  hÀ  é`öÿÿÿ£p  hÈ  éPöÿÿÿ£t  hĞ  é@öÿÿÿ£x  hØ  é0öÿÿÿ£|  hà  é öÿÿÿ£€  hè  éöÿÿÿ£„  hğ  é öÿÿÿ£ˆ  hø  éğõÿÿÿ£Œ  h   éàõÿÿÿ£  h  éĞõÿÿÿ£”  h  éÀõÿÿÿ£˜  h  é°õÿÿÿ£œ  h   é õÿÿÿ£   h(  éõÿÿÿ£¤  h0  é€õÿÿÿ£¨  h8  épõÿÿÿ£¬  h@  é`õÿÿÿ£°  hH  éPõÿÿÿ£´  hP  é@õÿÿÿ£¸  hX  é0õÿÿÿ£¼  h`  é õÿÿÿ£À  hh  éõÿÿÿ£Ä  hp  é õÿÿÿ£È  hx  éğôÿÿÿ£Ì  h€  éàôÿÿÿ£Ğ  hˆ  éĞôÿÿÿ£Ô  h  éÀôÿÿÿ£Ø  h˜  é°ôÿÿÿ£Ü  h   é ôÿÿÿ£à  h¨  éôÿÿÿ£ä  h°  é€ôÿÿÿ£è  h¸  épôÿÿÿ£ì  hÀ  é`ôÿÿÿ£ğ  hÈ  éPôÿÿÿ£ô  hĞ  é@ôÿÿÿ£ø  hØ  é0ôÿÿÿ£ü  hà  é ôÿÿÿ£   hè  éôÿÿÿ£  hğ  é ôÿÿÿ£  hø  éğóÿÿÿ£  h   éàóÿÿÿ£  h  éĞóÿÿÿ£  h  éÀóÿÿÿ£  h  é°óÿÿÿ£  h   é óÿÿÿ£   h(  éóÿÿÿ£$  h0  é€óÿÿÿ£(  h8  épóÿÿÿ£,  h@  é`óÿÿÿ£0  hH  éPóÿÿÿ£4  hP  é@óÿÿÿ£8  hX  é0óÿÿÿ£<  h`  é óÿÿÿ£@  hh  éóÿÿÿ£D  hp  é óÿÿÿ£H  hx  éğòÿÿÿ£L  h€  éàòÿÿÿ£P  hˆ  éĞòÿÿÿ£T  h  éÀòÿÿÿ£X  h˜  é°òÿÿÿ£\  h   é òÿÿÿ£`  h¨  éòÿÿÿ£d  h°  é€òÿÿÿ£h  h¸  épòÿÿÿ£l  hÀ  é`òÿÿÿ£p  hÈ  éPòÿÿÿ£t  hĞ  é@òÿÿÿ£x  hØ  é0òÿÿÿ£|  hà  é òÿÿÿ£€  hè  éòÿÿÿ£„  hğ  é òÿÿÿ£ˆ  hø  éğñÿÿÿ£Œ  h   éàñÿÿÿ£  h  éĞñÿÿÿ£”  h  éÀñÿÿÿ£˜  h  é°ñÿÿÿ£œ  h   é ñÿÿÿ£   h(  éñÿÿÿ£¤  h0  é€ñÿÿÿ£¨  h8  épñÿÿÿ£¬  h@  é`ñÿÿÿ£°  hH  éPñÿÿÿ£´  hP  é@ñÿÿÿ£¸  hX  é0ñÿÿÿ£¼  h`  é ñÿÿÿ£À  hh  éñÿÿÿ£Ä  hp  é ñÿÿÿ£È  hx  éğğÿÿÿ£Ì  h€  éàğÿÿÿ£Ğ  hˆ  éĞğÿÿÿ£Ô  h  éÀğÿÿÿ£Ø  h˜  é°ğÿÿÿ£Ü  h   é ğÿÿÿ£à  h¨  éğÿÿÿ£ä  h°  é€ğÿÿÿ£è  h¸  épğÿÿÿ£ì  hÀ  é`ğÿÿÿ£ğ  hÈ  éPğÿÿÿ£ô  hĞ  é@ğÿÿÿ£ø  hØ  é0ğÿÿÿ£ü  hà  é ğÿÿÿ£   hè  éğÿÿÿ£  hğ  é ğÿÿÿ£  hø  éğïÿÿÿ£  h   éàïÿÿÿ£  h  éĞïÿÿÿ£  h  éÀïÿÿÿ£  h  é°ïÿÿÿ£  h   é ïÿÿÿ£   h(  éïÿÿÿ£$  h0  é€ïÿÿÿ£(  h8  épïÿÿÿ£,  h@  é`ïÿÿÿ£0  hH  éPïÿÿÿ£4  hP  é@ïÿÿÿ£8  hX  é0ïÿÿÿ£<  h`  é ïÿÿÿ£@  hh  éïÿÿÿ£D  hp  é ïÿÿÿ£H  hx  éğîÿÿÿ£L  h€  éàîÿÿÿ£P  hˆ  éĞîÿÿÿ£T  h  éÀîÿÿÿ£X  h˜  é°îÿÿÿ£\  h   é îÿÿÿ£`  h¨  éîÿÿÿ£d  h°  é€îÿÿÿ£h  h¸  épîÿÿÿ£l  hÀ  é`îÿÿÿ£p  hÈ  éPîÿÿÿ£t  hĞ  é@îÿÿÿ£x  hØ  é0îÿÿÿ£|  hà  é îÿÿÿ£€  hè  éîÿÿÿ£„  hğ  é îÿÿÿ£ˆ  hø  éğíÿÿÿ£Œ  h 	  éàíÿÿÿ£  h	  éĞíÿÿÿ£”  h	  éÀíÿÿÿ£˜  h	  é°íÿÿÿ£œ  h 	  é íÿÿÿ£   h(	  éíÿÿÿ£¤  h0	  é€íÿÿÿ£¨  h8	  épíÿÿÿ£¬  h@	  é`íÿÿÿ£°  hH	  éPíÿÿÿ£´  hP	  é@íÿÿÿ£¸  hX	  é0íÿÿÿ£¼  h`	  é íÿÿÿ£À  hh	  éíÿÿÿ£Ä  hp	  é íÿÿÿ£È  hx	  éğìÿÿÿ£Ì  h€	  éàìÿÿÿ£Ğ  hˆ	  éĞìÿÿÿ£Ô  h	  éÀìÿÿÿ£Ø  h˜	  é°ìÿÿÿ£Ü  h 	  é ìÿÿÿ£à  h¨	  éìÿÿÿ£ä  h°	  é€ìÿÿÿ£è  h¸	  épìÿÿÿ£ì  hÀ	  é`ìÿÿÿ£ğ  hÈ	  éPìÿÿÿ£ô  hĞ	  é@ìÿÿÿ£ø  hØ	  é0ìÿÿÿ£ü  hà	  é ìÿÿÿ£   hè	  éìÿÿÿ£  hğ	  é ìÿÿÿ£  hø	  éğëÿÿÿ£  h 
-  éàëÿÿÿ£  h
-  éĞëÿÿÿ£  h
-  éÀëÿÿÿ£  h
-  é°ëÿÿÿ£  h 
-  é ëÿÿÿ£   h(
-  éëÿÿÿ£$  h0
-  é€ëÿÿÿ£(  h8
-  épëÿÿÿ£,  h@
-  é`ëÿÿÿ£0  hH
-  éPëÿÿÿ£4  hP
-  é@ëÿÿÿ£8  hX
-  é0ëÿÿÿ£<  h`
-  é ëÿÿÿ£@  hh
-  éëÿÿÿ£D  hp
-  é ëÿÿÿ£H  hx
-  éğêÿÿÿ£L  h€
-  éàêÿÿÿ£P  hˆ
-  éĞêÿÿÿ£T  h
-  éÀêÿÿÿ£X  h˜
-  é°êÿÿÿ£\  h 
-  é êÿÿÿ£`  h¨
-  éêÿÿÿ£d  h°
-  é€êÿÿÿ£h  h¸
-  épêÿÿÿ£l  hÀ
-  é`êÿÿÿ£p  hÈ
-  éPêÿÿÿ£t  hĞ
-  é@êÿÿÿ£x  hØ
-  é0êÿÿÿ£|  hà
-  é êÿÿÿ£€  hè
-  éêÿÿÿ£„  hğ
-  é êÿÿÿ£ˆ  hø
-  éğéÿÿÿ£Œ  h   éàéÿÿÿ£  h  éĞéÿÿÿ£”  h  éÀéÿÿÿ£˜  h  é°éÿÿÿ£œ  h   é éÿÿÿ£   h(  ééÿÿÿ£¤  h0  é€éÿÿÿ£¨  h8  épéÿÿÿ£¬  h@  é`éÿÿÿ£¼  f        ¡    ffffL$ƒäğÿqüU‰åWVSèË@  ÃC Qì  ‹‰…Xşÿÿ‹A‰…`şÿÿe¡   ‰Eä1À…ˆşÿÿÇ…pşÿÿ    ‰…<şÿÿPèVH è¾ ^³»,şÿ_VjèúÿÿXZVj è÷ùÿÿYƒ9)şÿ^³-şÿPVèâüÿÿ‰4$èúïÿÿ_ÿ³È  èşÿÿƒK)şÿ‰…8şÿÿ‰$èšöÿÿ‰ÆX…tşÿÿZPj è(óÿÿƒÄ9Æ¿  ƒì…|şÿÿ‰…@şÿÿPèˆW  ƒÄ‰…şÿÿ…Àt5ƒ9şÿQjPj èŠíÿÿPƒ)şÿPƒ)şÿÿµşÿÿPè°ïÿÿƒÄjèfóÿÿ‹…|şÿÿ‰…dşÿÿ‰ƒÄ7  ‹ƒÌ  h    jj ‰… şÿÿÿ0èhõÿÿ‹ƒ´  h    jj ‰…4şÿÿÿ0èLõÿÿƒÄƒR)şÿPè½ñÿÿƒÄ…À„À+  ‹…|şÿÿÇ€Ø     “d8  ¸=   ¹   ƒì‰×“ä7  óª‰×¸    ¹   óª‹ƒä  ‰…øıÿÿPè¥ûÿÿƒşÿÿ‰…üıÿÿ‰$è‘ûÿÿ_Xj ‹…|şÿÿƒÀ\PèNüÿÿƒÄƒ½Xşÿÿ „<  ‹…`şÿÿ‹ …À„<  ‹•|şÿÿ1ö‰Bè>3 ‰µ0şÿÿ‰…(şÿÿ‹…|şÿÿ‰•,şÿÿÇ€€  ÿÿÿÿÇ€„  ÿÿÿÿ‹ƒè  ‰µHşÿÿ³°6şÿ‰…Pşÿÿ´&    v ƒìVÿµ`şÿÿÿµXşÿÿè{óÿÿƒÄ‰…xşÿÿƒøÿ„  ƒèBƒø8‡Ø-  ‹Œƒ$AşÿÙÿáf‹…|şÿÿö@(t*ƒìƒt6şÿjPj è±ëÿÿZYPÿµ|şÿÿèC ‹…|şÿÿƒÄƒH(ë„t& ƒƒì8  ‹ƒä8  …ÀtƒìPè†éÿÿƒÄ‹ƒè  ƒìj ÿ0ÿµ|şÿÿèë ƒÄ‰ƒä8  é=ÿÿÿt& ƒƒè8  é,ÿÿÿt& ‹|şÿÿ‹Q(‰×‰ĞƒÏƒÈ ƒâDÇ‰A(éÿÿÿ´&    ‹•|şÿÿ‹B(¨…;ÿÿÿƒÈ‰B(éäşÿÿt& ‹…Pşÿÿ‹‹…|şÿÿ‰Œ  éÇşÿÿ´&    ‹•|şÿÿ‹B(¨
-…ûşÿÿƒÈ‰B(é¤şÿÿt& Çƒğ8     é‘şÿÿƒì‹»è  …ØşÿÿPƒk)şÿPÿ7è¢òÿÿ‹•Øşÿÿ‹ÜşÿÿƒÄ‰…Lşÿÿ‹…|şÿÿƒ½Lşÿÿ‰P0‰H4uWH$   é<şÿÿt& Çƒô8     é)şÿÿ´&    f‹…|şÿÿƒì„  ‹»è  Pƒ€EşÿPÿ7è-òÿÿƒÄƒø„ñıÿÿ‹?‹µxşÿÿPƒà8şÿjPj èèéÿÿ‰<$VP‹…4şÿÿjÿ0èDøÿÿƒÄjèÊïÿÿ´&    v ‹½|şÿÿ‹“è  ƒìj ÿ2‰•Lşÿÿÿw\èÏO ƒÄ‹•Lşÿÿ‰‡”  ‹…|şÿÿ‹¸”  …ÿ…lıÿÿƒp)şÿ‹:QjPj èiéÿÿWP‹…|şÿÿj ÿpè—ëÿÿƒÄj ÿµ|şÿÿèç ƒÄé/ıÿÿ´&    ‹…|şÿÿH(   éıÿÿ¶    ‹…|şÿÿH(€   éşüÿÿ¶    ‹“ø8  B‰ƒø8  ‹…|şÿÿ…ÒtH(   ƒH(@éÏüÿÿ´&    ‹½|şÿÿ‹…Pşÿÿƒìj ÿ0WèO ƒÄ‰Gé¤üÿÿt& ‹…|şÿÿƒìˆ  é{şÿÿt& ‹ƒè  ‹ ‰…Hşÿÿéuüÿÿt& ‹…|şÿÿH(   é^üÿÿ¶    ‹…|şÿÿ“äûÿƒì‹»è  ‰   È  Pƒ€EşÿPÿ7èYğÿÿƒÄƒø…,şÿÿ‹•|şÿÿ‹‚È  …Àˆv  „üÿÿé{  ¶    ‹ƒè  ƒìj
-j ÿ0èøÿÿ‹•|şÿÿƒÄ‰B,éÓûÿÿÇ…0şÿÿ   éÄûÿÿ‹ƒô8  ‰…Lşÿÿ…À…  ‹…Xşÿÿ‹“¸  ‹µ|şÿÿƒè;…37  ‹F(%  =  „œ'  öF(tuƒ»ø8   …)  ƒ»ä8   „t'  ‰•PşÿÿPƒ,7şÿjPj èYçÿÿPƒ)şÿP‹…|şÿÿj ÿpèéÿÿƒÄj ÿµ|şÿÿèÑ ‹µ|şÿÿƒÄ‹•Pşÿÿ‹F(¨tƒÈ‰F(PP‹`şÿÿj?‹‰•Pşÿÿÿ4èûíÿÿƒÄ‹•Pşÿÿ…À„u%  H‰NÆ  ‹µ|şÿÿP‹‹½`şÿÿj ‰•Pşÿÿÿ4‡ÿv\èïL ƒÄ‹•Pşÿÿ‰F‹…|şÿÿƒx „È'  ‹…Hşÿÿ…À„  ‹|şÿÿ‰HşÿÿVj PQè ƒÄ‰Ç…À„^  ‹°)şÿ‰… şÿÿ‰Dşÿÿ‹º)şÿ‰$şÿÿëLP…€şÿÿj PRè2íÿÿ‹•€şÿÿƒÄ€: …  Pÿƒú‡	  ‹Hşÿÿ‰X  ´&    …ö„Õ   ‰÷€? „Ê   ƒìj,WèòìÿÿƒÄ‰…€şÿÿ‰Æ…ÀtÆ  ‹…€şÿÿpƒìj=WèÌìÿÿƒÄ‰Â…À„   ƒìÆ  ƒÂƒ‡)şÿ‰•PşÿÿPWèsáÿÿƒÄ‹•Pşÿÿ…À„@ÿÿÿ‰•PşÿÿPPƒ£)şÿPWèMáÿÿƒÄ‹•Pşÿÿ…À…ñ  P…€şÿÿj PRèìíÿÿ‹€şÿÿƒÄ€9 …§*  ‹Hşÿÿ‰€  ‰‘„  é#ÿÿÿ‹… şÿÿƒìPè4ãÿÿƒÄƒ½Lşÿÿ …Ä4  ƒìƒ=+şÿPèµéÿÿ‹µ|şÿÿƒÄ…ÀtN( €  ‹F(% „  = „  „~%  ‹F(% À  = À  „*%  ƒìƒO+şÿPèléÿÿƒÄ…Àt‰ƒ  ƒìƒûÿ½xşÿÿPèŠ X‹…|şÿÿZ\  Pƒ  Pè` ƒ]+şÿY^Wj j Pƒe&şÿ‰…DşÿÿP‹…|şÿÿÿ°\  è ƒÄ ƒ½xşÿÿ ‹µ|şÿÿtƒN(0PPƒi+şÿWj j PÿµDşÿÿÿ¶\  èß ƒÄ ƒ½xşÿÿ t
-Çƒğ8     PPƒÑ)şÿWj j P‹…|şÿÿÿµDşÿÿÿ°\  è¤ ƒÄ ƒ½xşÿÿ ‹µ|şÿÿtN(   PPƒè)şÿWj j PÿµDşÿÿÿ¶\  èl ƒÄ ƒ½xşÿÿ ‹µ|şÿÿ…  ƒ¾„  ÿ„¢  ‹F(‰Ââ   ú   u€äß‰F(ƒ½0şÿÿ …š   ƒ»ø8   „6  ƒ»ä8   …X4  •,ÿÿÿ1À¹"   ‰×µ(ÿÿÿó«ƒdûÿ‰…(ÿÿÿPj Vjè»ñÿÿƒÄj Vjè®ñÿÿƒÄƒÄşúÿÇE¬   ‰…(ÿÿÿj Vj
-èñÿÿƒÄƒ´ûÿ‰…(ÿÿÿj VjèuñÿÿƒÁ.şÿ‰$èwçÿÿƒÄ‰…Pşÿÿ…À„%&  ƒìÿµPşÿÿèØéÿÿƒÀ‰$èçÿÿƒÄ‰Â…À„i4  ³¶.şÿ¹   ‰Çó¤ƒìR‰•Lşÿÿè¢éÿÿZ‹•LşÿÿYĞfÇ : ƒÀÿµPşÿÿPèÄåÿÿ‹•LşÿÿƒÄƒìRèÒíÿÿƒÄ³Ô+şÿ´&    fƒìjVè%ŞÿÿƒÄ…ÀˆZ  ƒø~åƒìPèÌòÿÿƒÄ‹½dşÿÿƒìWè
-° ‹GƒÄ…ÀtwPƒŞ+şÿ1öjjPè­äÿÿƒÄƒ½Xşÿÿ ‹½dşÿÿë;´&    fƒìÿwj èãíÿÿƒÄ‹…`şÿÿƒìÿwÿ4°ƒÆè¹ñÿÿƒÄ9µXşÿÿuÎRR‹…dşÿÿÿpj
-è¬íÿÿƒÄ‹½dşÿÿ‹G…À„¨   Pƒ\9şÿj'jPè'äÿÿƒë+şÿÿ·P  Pjÿwè°ïÿÿ‹…`şÿÿƒÄ ÿ0ƒ,şÿPjÿwè”ïÿÿƒÄƒ½Xşÿÿ~<¾   »,şÿt& ‹…`şÿÿƒìÿ4°‹…dşÿÿVƒÆWjÿpèWïÿÿƒÄ 9µXşÿÿuÔ‹…dşÿÿÿpƒ­ZşÿjjPè“ãÿÿƒÄ‹½dşÿÿƒì‡œ  ‰…şÿÿj Pè# ƒÄöG(„g  ƒ»ô8   …Z  PP‹½dşÿÿGTPÿwè5ãÿÿƒÄ‰Æ‹…dşÿÿ…ö…ß  ‹HT‹@(öÁ„ö  ‰Êƒâƒú„^  ¨…  öÄt	öÁ…ù  ‹½dşÿÿ€á‹w„²  Pƒq,şÿjPj èàÿÿƒÄVPWè ƒÄ‹…dşÿÿƒ¸Ø   tö@Tt"Pƒš,şÿjPj èØßÿÿZYPÿµdşÿÿèj ƒÄƒìƒ·,şÿ³)şÿPèBåÿÿƒÄƒ°9şÿjPj èŸßÿÿ‹½dşÿÿƒÄPVWè
- ƒ¸,şÿ‰$èåÿÿƒÄƒ$:şÿjPj èmßÿÿƒÄj PWèq ƒÄ…À…ù   ƒ¼,şÿWjPj èEßÿÿƒÄPVjèÉéÿÿ1À‰$è/åÿÿƒ',şÿPƒ2,şÿÿµ8şÿÿPÿµdşÿÿè`
- ƒÄƒ»ô8   „wşÿÿƒì‹½tşÿÿh ·+èíçÿÿƒÄ‰ÆƒB,şÿjPj èØŞÿÿWVPÿµdşÿÿè
- ƒÄj èÀäÿÿè+çÿÿƒìÿ0èaäÿÿƒÄ‰Æƒ49şÿjPj èœŞÿÿVP‹…4şÿÿjÿ0èûìÿÿƒÄ ézüÿÿ‹xPƒ„9şÿjPj èoŞÿÿWPƒQ,şÿVPè àÿÿƒÄ ‹…dşÿÿö@(uƒ¸Ø   „¨  Ç…şÿÿ   ‹½dşÿÿÇ…Lşÿÿ  ‹G0‹W4Ç…şÿÿÿÿÿÿÇ…şÿÿÿÿÿÿ‰G81À‰… şÿÿ‰…Hşÿÿƒe&şÿ‰…DşÿÿƒÌ,şÿ‰…8şÿÿ‹ƒÔ  ‰W<‰…0şÿÿƒè,şÿ‰…4şÿÿ‹ƒÀ  ‰…(şÿÿ‹ƒÜ  ‰…$şÿÿƒìÿµ8şÿÿèVâÿÿƒÄ…À„Í  ‹…(şÿÿ‹$şÿÿ‹8‹…0şÿÿ‹ ‰‹…dşÿÿƒìÿµ@şÿÿj j ÿµ4şÿÿÿµDşÿÿÿ°\  è ‹…|şÿÿƒÄ …À„è	  Lşÿÿ   ‹dşÿÿ‹A(¨uQ‹IT‹µLşÿÿ‰Ê‰Xşÿÿ‰ñÎ@  ƒâƒÉƒúEÎ‰Lşÿÿ‰Îö…XşÿÿtöÄtæÿ¿ÿÿ‰µLşÿÿ´&    v ‹…dşÿÿ‹€Œ  …À„Ú  Ç…Øşÿÿ    €8 …K  ƒìƒô,şÿPèZáÿÿƒÄ‰…Øşÿÿ‰Æ…À„à  ƒìƒ,-şÿPVèWØÿÿƒÄ…À„Š  €> „  PPjVè‰æÿÿƒÄ‰…`şÿÿ…À…f  ‹…dşÿÿƒìÿpè‡ÚÿÿƒÄ…À„„-  ƒìP‰…şÿÿèmåÿÿ‹Øşÿÿ‰…Xşÿÿ‰$‰PşÿÿèCãÿÿZÿµXşÿÿ‰Æè5ãÿÿD‰$èùàÿÿƒÄ‹Pşÿÿ‹•şÿÿ…À‰Æ„-  ‰•PşÿÿPPƒ1-şÿÿµXşÿÿQPjÿjVèğìÿÿ‹•PşÿÿƒÄRèÁÙÿÿ‰4$è9İÿÿƒÄ…Àyèäÿÿ‹ ‰…Xşÿÿƒø…g"  ƒìWèÃáÿÿƒÄ‰…Xşÿÿ…Àu"‹ƒØ  ƒì‹8VèÕåÿÿƒÄ‰…Xşÿÿ…À„î  ƒ½`şÿÿ „‘*  ƒìÿµØşÿÿèIÙÿÿƒÄƒìVè=ÙÿÿƒÄƒÈ:şÿjPj èÛÿÿ‹µXşÿÿPƒ)şÿP‹…dşÿÿVÿpè=İÿÿƒÄ …ö…ê
-  ‹…dşÿÿ‹•Lşÿÿƒìpşÿÿ‰Pşÿÿ‰PXQ‰ùèL.  ƒÄ‰Æ‹…dşÿÿ‹H8‰Xşÿÿ‹H<‰`şÿÿXşÿÿ…c  ö@(…Y  ö@%…O  ş·+”Àş˜·+”ÂĞuLş<·+tD…ö„U  †½HÔ€ƒø†
-  ‹…Hşÿÿ‰µHşÿÿ‰…Xşÿÿƒ½ şÿÿ …Ú)  ‹…dşÿÿ‹xéX  ‰µˆşÿÿQÿµ<şÿÿjDÿµdşÿÿès4 ƒÄƒ½Hşÿÿ …  1Ò‰•ˆşÿÿ‹…pşÿÿö@
-…Œ   ƒx†_  …ö…  Pƒs-şÿjPj èÈÙÿÿƒÄ‰…`şÿÿ‹…dşÿÿ‹Pƒì:şÿ‰•XşÿÿjPj è Ùÿÿ‹`şÿÿ‹•XşÿÿQRPÿµdşÿÿè† ‹…dşÿÿƒÄ ‹H8‰şÿÿ‹H<‰şÿÿWÿpÿµpşÿÿPè; ƒÄƒ½pşÿÿ tƒìÿµPşÿÿèäÿÿƒÄƒìÿµPşÿÿ‹•Lşÿÿ‰ù‹…dşÿÿè¢,  ƒÄ‰Â…ö…+$  …À„#$  ƒ½pşÿÿ tƒì‰…XşÿÿÿµPşÿÿè°ãÿÿ‹•XşÿÿƒÄƒìRèŞáÿÿƒÄ‰Æ‹…dşÿÿ‹Pƒ;şÿ‰•XşÿÿjPj èºØÿÿ‹•XşÿÿV‹µdşÿÿRPVè¥ ƒÄƒ4;şÿ‰µdşÿÿ‹vjPj è‰ØÿÿƒÄV‹µdşÿÿPVèx ‹şÿÿ‰ğ‰N8‹şÿÿ‰N<Z‰ùÿµPşÿÿ‹•LşÿÿèĞ+  1ÉƒÄ‰ şÿÿ‰Æv †½HÔ€ƒø†á  …ö…Ïıÿÿ‹•dşÿÿ‹…pşÿÿ‹z$H   ‹H‰½Xşÿÿç   u`‹I¾   ƒìB@‰…XşÿÿÓæPVÿrèrèÿÿƒÄ‰…ˆşÿÿƒø„«  =P·+„¾  …À…  ‹…dşÿÿH$   …ÿ…ôùÿÿ‹…pşÿÿ‹dşÿÿ‹x‹‘P  ƒL‰‰P`‡°  ‹…dşÿÿ‹p…ö„Ì  ¶„ÒtAˆ•Xşÿÿèaèÿÿ¶•Xşÿÿ‰½Xşÿÿ‰Áf‹9¾ÂöDG u€ú:uÆ_¶VƒÆ„Òuá‹½Xşÿÿ‹…dşÿÿ‹@…Àt]‹dşÿÿ“©-şÿwhÿqRjPèsåÿÿ‰4$è;ßÿÿƒÄ…À„s  ‹…dşÿÿ€x ‹@…˜  ‹…dşÿÿÿpƒ­ZşÿjjPè”ÙÿÿƒÄ‹…pşÿÿƒìÿpèĞ/ ‹µpşÿÿƒÄ‹Fö@at÷…Lşÿÿ   …İ  ‹µdşÿÿ‹F…Àt!ƒìGhPèÚÿÿPƒ.şÿPjÿvèÓäÿÿƒÄ ‹…dşÿÿö@T„Ø  öG`tC‹µdşÿÿöF(„»  Pƒ8>şÿjPj è)ÖÿÿƒÄPƒ)şÿPVè ‹‹@‹P‰$ÿRƒÄ‹O\áÀáÿÿ‰(ÿÿÿ‹G`%!üÿ‰…,ÿÿÿ‹Wdâ„şÿ‰•0ÿÿÿ…É…e  	Ğ…]  öGbt‹…pşÿÿƒ¸Ä    „S!  ‹dşÿÿ‹A<A8t
-öA(„+  ƒìjè0Öÿÿ‹pşÿÿƒÄ…ÀN…şÿÿ‹q‰Â‰…şÿÿ¸ 

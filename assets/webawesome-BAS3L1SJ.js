@@ -1,0 +1,1 @@
+import{r as e}from"./rolldown-runtime-DUjHZjTj.js";import{Pn as t}from"./dist-DGH1i86j.js";var n=e({registerIconLibrary:()=>t});export{n as t};

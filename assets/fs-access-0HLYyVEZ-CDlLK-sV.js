@@ -1,0 +1,1 @@
+export{a as FileSysDirHandleResource}from"./fs-access-boD1FsS3-BA86vpAp.js";

@@ -1,2301 +1,0 @@
-f i))
-    (loop while (and (< i (length s)) (digit-char-p (char s i)))
-          do (incf i))
-    (when (and (< i (length s)) (char= (char s i) #\.))
-      (incf i)
-      (loop while (and (< i (length s)) (digit-char-p (char s i)))
-            do (incf i)))
-    (values (read-from-string (subseq s start i)) i)))
-
-(defun json-parse-value (s i)
-  (setf i (json-skip-ws s i))
-  (when (>= i (length s))
-    (error "unexpected end of JSON"))
-  (let ((c (char s i)))
-    (cond
-      ((char= c #\")
-       (json-parse-string s i))
-      ((char= c #\{)
-       (json-parse-object s i))
-      ((char= c #\[)
-       (json-parse-array s i))
-      ((and (< (+ i 4) (length s)) (string= s "true" :start1 i :end1 (+ i 4)))
-       (values t (+ i 4)))
-      ((and (< (+ i 5) (length s)) (string= s "false" :start1 i :end1 (+ i 5)))
-       (values nil (+ i 5)))
-      ((and (< (+ i 4) (length s)) (string= s "null" :start1 i :end1 (+ i 4)))
-       (values nil (+ i 4)))
-      ((or (char= c #\-) (digit-char-p c))
-       (json-parse-number s i))
-      (t
-       (error "unexpected JSON at ~d: ~a" i c)))))
-
-(defun json-parse-array (s i)
-  (unless (char= (char s i) #\[)
-    (error "JSON array expected"))
-  (incf i)
-  (setf i (json-skip-ws s i))
-  (when (and (< i (length s)) (char= (char s i) #\]))
-    (return-from json-parse-array (values nil (1+ i))))
-  (let ((items nil))
-    (loop
-      (multiple-value-bind (v ni) (json-parse-value s i)
-        (push v items)
-        (setf i (json-skip-ws s ni)))
-      (cond
-        ((char= (char s i) #\])
-         (return (values (nreverse items) (1+ i))))
-        ((char= (char s i) #\,)
-         (incf i))
-        (t
-         (error "bad JSON array at ~d" i))))))
-
-(defun json-parse-object (s i)
-  (unless (char= (char s i) #\{)
-    (error "JSON object expected"))
-  (incf i)
-  (setf i (json-skip-ws s i))
-  (when (and (< i (length s)) (char= (char s i) #\}))
-    (return-from json-parse-object (values nil (1+ i))))
-  (let ((alist nil))
-    (loop
-      (multiple-value-bind (key ni) (json-parse-string s i)
-        (setf i (json-skip-ws s ni))
-        (unless (char= (char s i) #\:)
-          (error "JSON object expected ':'"))
-        (incf i)
-        (multiple-value-bind (val nj) (json-parse-value s i)
-          (push (cons (intern (string-upcase key) :keyword) val) alist)
-          (setf i (json-skip-ws s nj))))
-      (cond
-        ((char= (char s i) #\})
-         (return (values (nreverse alist) (1+ i))))
-        ((char= (char s i) #\,)
-         (incf i)
-         (setf i (json-skip-ws s i)))
-        (t
-         (error "bad JSON object at ~d" i))))))
-
-(defun json-decode (string)
-  (multiple-value-bind (value i) (json-parse-value string 0)
-    (setf i (json-skip-ws string i))
-    (unless (= i (length string))
-      (error "trailing JSON junk at ~d" i))
-    value))
-
-(defun json-escape (string)
-  (with-output-to-string (out)
-    (loop for c across string do
-      (case c
-        (#\" (write-string "\\\"" out))
-        (#\\ (write-string "\\\\" out))
-        (#\Newline (write-string "\\n" out))
-        (#\Return (write-string "\\r" out))
-        (#\Tab (write-string "\\t" out))
-        (t (write-char c out))))))
-
-(defun json-encode-value (value out)
-  (cond
-    ((null value)
-     (write-string "null" out))
-    ((eq value t)
-     (write-string "true" out))
-    ((stringp value)
-     (write-char #\" out)
-     (write-string (json-escape value) out)
-     (write-char #\" out))
-    ((numberp value)
-     (princ value out))
-    ((eq value :json-false)
-     (write-string "false" out))
-    ((and (consp value) (keywordp (car value)))
-     ;; improper use ‚Äî treat as singleton alist entry list elsewhere
-     (error "unexpected cons ~s" value))
-    ((listp value)
-     (if (and value (consp (first value)) (keywordp (car (first value))))
-         (json-encode-object value out)
-         (json-encode-array value out)))
-    (t
-     (error "cannot encode ~s" value))))
-
-(defun json-encode-array (items out)
-  (write-char #\[ out)
-  (loop for rest on items
-        for item = (car rest)
-        do (json-encode-value item out)
-           (when (cdr rest) (write-char #\, out)))
-  (write-char #\] out))
-
-(defun json-encode-object (alist out)
-  (write-char #\{ out)
-  (loop for rest on alist
-        for (key . val) = (car rest)
-        do (write-char #\" out)
-           (write-string (string-downcase (symbol-name key)) out)
-           (write-string "\":" out)
-           (json-encode-value val out)
-           (when (cdr rest) (write-char #\, out)))
-  (write-char #\} out))
-
-(defun json-encode (object)
-  (with-output-to-string (out)
-    (json-encode-value object out)))
-
-;;;; Filesystem helpers
-
-(defun trim (s)
-  (string-trim '(#\Space #\Tab #\Newline #\Return) s))
-
-(defun read-text (pathname)
-  (with-open-file (in pathname :direction :input :if-does-not-exist nil)
-    (unless in
-      (return-from read-text nil))
-    (let* ((len (file-length in))
-           (buf (make-string len)))
-      (read-sequence buf in)
-      buf)))
-
-(defun write-text (pathname text)
-  (ensure-directories-exist pathname)
-  (with-open-file (out pathname
-                       :direction :output
-                       :if-exists :supersede
-                       :if-does-not-exist :create)
-    (write-string text out)
-    (finish-output out)))
-
-(defun assoc-val (key alist)
-  (cdr (assoc key alist :test #'string-equal)))
-
-;;;; RPC
-
-(defun rpc-error (id message)
-  `((:result . nil)
-    (:error . ((:message . ,message)))
-    (:id . ,id)))
-
-(defun rpc-ok (id values)
-  `((:result . ,(coerce values 'list))
-    (:error . nil)
-    (:id . ,id)))
-
-(defun condition-string (err)
-  (with-output-to-string (out)
-    (format out "~a" err)))
-
-(defun handle-evaluate (params id)
-  (unless (and (consp params) (stringp (first params)))
-    (return-from handle-evaluate
-      (rpc-error id "evaluate requires params [command, model, ...args]")))
-  (let* ((name (first params))
-         (args (cddr params))
-         (*package* (find-package :cl-user))
-         (result (multiple-value-list
-                  (handler-case
-                      (apply #'cl-user::evaluate-act-r-command name args)
-                    (error (e)
-                      (return-from handle-evaluate
-                        (rpc-error id (condition-string e))))))))
-    (ignore-errors (finish-output cl-user::*console-stream*))
-    (if (first result)
-        (rpc-ok id (rest result))
-        (rpc-error id (or (second result) "evaluate failed")))))
-
-(defun handle-quit (params id)
-  (declare (ignore params))
-  (let ((response (rpc-ok id (list t))))
-    (write-response response)
-    (ignore-errors (finish-output cl-user::*console-stream*))
-    (ignore-errors (close cl-user::*console-stream*))
-    (ignore-errors (si:exit 0))
-    (ignore-errors (ext:quit 0))
-    response))
-
-;;;; Guest file staging via write-* RPC is unused; JS stages models with
-;;;; DataDevice.writeFile onto /ipc-in and load-model reads that path.
-
-;;; Load model with *package* bound to CL-USER (mailbox package would break define-model).
-(defun handle-load-model (params id)
-  (let ((pathname (first params)))
-    (unless (stringp pathname)
-      (return-from handle-load-model
-        (rpc-error id "load-model requires pathname string")))
-    (unless (probe-file pathname)
-      (return-from handle-load-model
-        (rpc-error id (format nil "file does not exist: ~a" pathname))))
-    ;; Clear a stuck top-level user from a prior failed load (single-threaded).
-    (ignore-errors (setf cl-user::*top-level-user* nil))
-    (handler-case
-        (let ((*package* (find-package :cl-user)))
-          (cl-user::internal-load-act-r-model pathname nil)
-          (ignore-errors (finish-output cl-user::*console-stream*))
-          (rpc-ok id (list pathname t)))
-      (error (e)
-        (rpc-error id (condition-string e))))))
-
-(defun console-text ()
-  (ignore-errors (finish-output cl-user::*console-stream*))
-  (or (read-text (out-path "console")) ""))
-
-(defun console-delta (before after)
-  (if (and (>= (length after) (length before))
-           (string= before (subseq after 0 (length before))))
-      (subseq after (length before))
-      after))
-
-(defun split-lines (text)
-  (let ((start 0)
-        (lines nil)
-        (len (length text)))
-    (loop for i from 0 below len
-          when (char= (char text i) #\Newline)
-            do (push (subseq text start i) lines)
-               (setf start (1+ i)))
-    (when (< start len)
-      (push (subseq text start) lines))
-    (nreverse lines)))
-
-(defun skip-space (line i)
-  (loop while (and (< i (length line))
-                   (member (char line i) '(#\Space #\Tab #\Return)))
-        do (incf i))
-  i)
-
-(defun parse-event-line (line)
-  (let ((len (length line))
-        (i (skip-space line 0)))
-    (when (or (>= i len)
-              (not (or (digit-char-p (char line i)) (char= (char line i) #\-))))
-      (return-from parse-event-line nil))
-    (let ((start i))
-      (when (char= (char line i) #\-) (incf i))
-      (loop while (and (< i len) (digit-char-p (char line i))) do (incf i))
-      (when (and (< i len) (char= (char line i) #\.))
-        (incf i)
-        (loop while (and (< i len) (digit-char-p (char line i))) do (incf i)))
-      (when (= i start)
-        (return-from parse-event-line nil))
-      (let ((time (read-from-string (subseq line start i))))
-        (setf i (skip-space line i))
-        (let ((mstart i))
-          (loop while (and (< i len)
-                           (not (member (char line i) '(#\Space #\Tab))))
-                do (incf i))
-          (when (= i mstart)
-            (return-from parse-event-line nil))
-          (let ((module (subseq line mstart i)))
-            (when (or (search "Stopped because" line)
-                      (every (lambda (c) (char= c #\-)) module))
-              (return-from parse-event-line nil))
-            (setf i (skip-space line i))
-            (list time
-                  (string-downcase module)
-                  (string-trim '(#\Space #\Tab #\Return) (subseq line i)))))))))
-
-(defun last-trace-event (text)
-  (let ((found nil))
-    (dolist (line (split-lines text) found)
-      (let ((event (parse-event-line line)))
-        (when event (setf found event))))))
-
-(defun actr-command (name &rest args)
-  (let ((*package* (find-package :cl-user)))
-    (multiple-value-list
-     (apply #'cl-user::evaluate-act-r-command name args))))
-
-(defun actr-ok (values)
-  (unless (first values)
-    (error "~a" (or (second values) "ACT-R command failed")))
-  (rest values))
-
-(defun command-value (name &rest args)
-  (first (actr-ok (apply #'actr-command name args))))
-
-(defun json-slot-value (value)
-  (cond ((null value) nil)
-        ((stringp value) value)
-        ((numberp value) value)
-        ((symbolp value) (string-downcase (symbol-name value)))
-        (t (string-downcase (princ-to-string value)))))
-
-(defun keyword-name (symbol)
-  (intern (string-upcase (symbol-name symbol)) :keyword))
-
-(defun snapshot-chunk (chunk)
-  (let ((slots (command-value "chunk-filled-slots-list" chunk))
-        (pairs nil))
-    (when (symbolp slots)
-      (setf slots (list slots)))
-    (unless (listp slots)
-      (setf slots nil))
-    (dolist (slot slots)
-      (let ((value (json-slot-value (command-value "chunk-slot-value" chunk slot))))
-        (when value
-          (push (cons (keyword-name slot) value) pairs))))
-    (nreverse pairs)))
-
-(defun snapshot-buffers ()
-  (let ((names (command-value "buffers"))
-        (pairs nil))
-    (when (symbolp names)
-      (setf names (list names)))
-    (unless (listp names)
-      (setf names nil))
-    (dolist (name names)
-      (when (symbolp name)
-        (let ((chunk (command-value "buffer-read" name)))
-          (push (cons (keyword-name name)
-                      (if chunk (snapshot-chunk chunk) nil))
-                pairs))))
-    (nreverse pairs)))
-
-(defun debug-step-snapshot ()
-  (let* ((before (console-text))
-         (run (actr-ok (actr-command "run-n-events" 1)))
-         (time-passed (first run))
-         (event-count (second run)))
-    (ignore-errors (finish-output cl-user::*console-stream*))
-    (let* ((event (last-trace-event (console-delta before (console-text))))
-           (done (or (and (numberp event-count) (zerop event-count))
-                     (and (null event-count) (null event)))))
-      `((:time . ,(cond ((numberp time-passed) time-passed)
-                        (event (first event))
-                        (t nil)))
-        (:module . ,(and event (second event)))
-        (:details . ,(and event (third event)))
-        (:done . ,(if done t :json-false))
-        (:buffers . ,(snapshot-buffers))))))
-
-(defun handle-debug-step (params id)
-  (declare (ignore params))
-  (handler-case
-      (let ((*package* (find-package :cl-user)))
-        (ignore-errors (finish-output cl-user::*console-stream*))
-        (rpc-ok id (list (debug-step-snapshot))))
-    (error (e)
-      (rpc-error id (condition-string e)))))
-
-(defun callback-value (value)
-  (cond ((null value) nil)
-        ((eq value t) t)
-        ((stringp value) value)
-        ((characterp value) (string value))
-        ((numberp value) value)
-        ((symbolp value) (string-downcase (symbol-name value)))
-        ((listp value) (mapcar #'callback-value value))
-        (t (princ-to-string value))))
-
-(defun command-name (params)
-  (let ((name (first params)))
-    (when (and (stringp name) (plusp (length name)))
-      name)))
-
-(defun handle-check (params id)
-  (let ((name (command-name params)))
-    (unless name
-      (return-from handle-check (rpc-error id "Invalid command name")))
-    (if (gethash name *client-commands*)
-        (rpc-ok id (list name "python"))
-        (rpc-ok id (list nil nil)))))
-
-(defun handle-add (params id)
-  (let ((name (command-name params))
-        (call-name (second params))
-        (documentation (third params)))
-    (unless name
-      (return-from handle-add (rpc-error id "Invalid command name")))
-    (handler-case
-        (let ((hook (if (stringp call-name) call-name name)))
-          (cl-user::add-act-r-command
-           name
-           (lambda (&rest args)
-             (push (list hook (mapcar #'callback-value args)) *pending-callbacks*)
-             t)
-           (if (stringp documentation)
-               documentation
-               "No documentation provided."))
-          (setf (gethash name *client-commands*) t)
-          (rpc-ok id (list t)))
-      (error (e)
-        (rpc-error id (condition-string e))))))
-
-(defun remember-monitor (watched watcher)
-  (when (and (stringp watched) (stringp watcher))
-    (push (cons watched watcher) *command-monitors*)))
-
-(defun forget-monitor (watched watcher)
-  (setf *command-monitors*
-        (remove-if (lambda (pair)
-                     (and (or (null watched) (string-equal (car pair) watched))
-                          (or (null watcher) (string-equal (cdr pair) watcher))))
-                   *command-monitors*)))
-
-(defun handle-monitor (params id)
-  (handler-case
-      (progn
-        (cl-user::monitor-act-r-command (first params) (second params))
-        (remember-monitor (first params) (second params))
-        (rpc-ok id (list t)))
-    (error (e)
-      (rpc-error id (condition-string e)))))
-
-(defun handle-remove-monitor (params id)
-  (handler-case
-      (progn
-        (cl-user::remove-act-r-command-monitor (first params) (second params))
-        (forget-monitor (first params) (second params))
-        (rpc-ok id (list t)))
-    (error (e)
-      (rpc-error id (condition-string e)))))
-
-(defun deliver-human-key (key)
-  (let ((before *pending-callbacks*))
-    (ignore-errors (actr-command "output-key" nil key))
-    (when (eq before *pending-callbacks*)
-      (dolist (pair *command-monitors*)
-        (when (string-equal (car pair) "output-key")
-          (push (list (cdr pair) (list nil key)) *pending-callbacks*))))))
-
-(defun handle-human-keys (params id)
-  (handler-case
-      (dolist (key params)
-        (unless (stringp key)
-          (error "Invalid key"))
-        (deliver-human-key key))
-    (error (e)
-      (return-from handle-human-keys (rpc-error id (condition-string e)))))
-  (ignore-errors (cl-user::process-events))
-  (rpc-ok id (list nil)))
-
-(defun handle-remove (params id)
-  (let ((name (command-name params)))
-    (unless name
-      (return-from handle-remove (rpc-error id "Invalid command name")))
-    (handler-case
-        (progn
-          (cl-user::remove-act-r-command name)
-          (remhash name *client-commands*)
-          (forget-monitor nil name)
-          (rpc-ok id (list t)))
-      (error (e)
-        (rpc-error id (condition-string e))))))
-
-(defun neurospace-window-handler (message)
-  (when (listp message)
-    (push (callback-value message) *pending-windows*))
-  t)
-
-(defun install-exp-window-handler ()
-  (handler-case
-      (progn
-        (cl-user::add-act-r-command
-         "neurospace-window"
-         #'neurospace-window-handler
-         "Neurospace visible experiment window")
-        (cl-user::add-virtual-window-handler "neurospace-window" t)
-        (format t "~%ACT-R mailbox[~a] experiment window handler installed~%" *slot*))
-    (error (e)
-      (format t "~%ACT-R mailbox[~a] window handler unavailable: ~a~%" *slot* e)))
-  (finish-output))
-
-(defun attach-callbacks (response)
-  (let ((callbacks (nreverse *pending-callbacks*))
-        (windows (nreverse *pending-windows*)))
-    (setf *pending-callbacks* nil
-          *pending-windows* nil)
-    (when callbacks
-      (setf response (acons :callbacks callbacks response)))
-    (when windows
-      (setf response (acons :windows windows response)))
-    response))
-
-(defun handle-request (message)
-  (let* ((method (assoc-val :method message))
-         (params (assoc-val :params message))
-         (id (assoc-val :id message)))
-    (cond
-      ((null method)
-       (rpc-error id "missing method"))
-      ((string-equal method "evaluate")
-       (handle-evaluate params id))
-      ((string-equal method "load-model")
-       (handle-load-model params id))
-      ((string-equal method "debug-step")
-       (handle-debug-step params id))
-      ((string-equal method "quit")
-       (handle-quit params id))
-      ((string-equal method "check")
-       (handle-check params id))
-      ((string-equal method "add")
-       (handle-add params id))
-      ((string-equal method "monitor")
-       (handle-monitor params id))
-      ((string-equal method "remove-monitor")
-       (handle-remove-monitor params id))
-      ((string-equal method "remove")
-       (handle-remove params id))
-      ((string-equal method "human-keys")
-       (handle-human-keys params id))
-      (t
-       (rpc-error id
-                  (format nil "unsupported method ~s"
-                          method))))))
-
-(defun clear-response ()
-  (ignore-errors (delete-file (out-path "res.ready")))
-  (ignore-errors (delete-file (out-path "res.json"))))
-
-(defun write-response (object)
-  (clear-response)
-  (write-text (out-path "res.json") (json-encode object))
-  (write-text (out-path "res.ready")
-              (princ-to-string (or (assoc-val :id object) ""))))
-
-(defun process-once ()
-  (let* ((token (princ-to-string *next-req-id*))
-         (ready-path (in-path (concatenate 'string "r" token ".ready")))
-         (json-path (in-path (concatenate 'string "r" token ".json"))))
-    (unless (probe-file ready-path)
-      (return-from process-once nil))
-    (let* ((body (read-text json-path))
-           (message (handler-case (json-decode body)
-                      (error (e)
-                        (write-response
-                         (rpc-error *next-req-id*
-                                    (format nil "invalid JSON: ~a" e)))
-                        (incf *next-req-id*)
-                        (return-from process-once t)))))
-      (format t "~%mailbox[~a]: ~a id=~a~%"
-              *slot*
-              (assoc-val :method message)
-              (assoc-val :id message))
-      (finish-output)
-      (ignore-errors (finish-output cl-user::*console-stream*))
-      (write-response (attach-callbacks (handle-request message)))
-      (incf *next-req-id*)
-      t)))
-
-(defun announce-ready ()
-  (install-exp-window-handler)
-  (write-text (out-path "progress") "ready")
-  (write-text (out-path "ready")
-              (cl-user::act-r-version-string))
-  (format t "~%ACT-R mailbox[~a] ready (evaluate + quit)~%" *slot*)
-  (format t "ACT-R ~a~%" (cl-user::act-r-version-string))
-  (finish-output)
-  (ignore-errors (finish-output cl-user::*console-stream*)))
-
-(defun serve (&key (announce t))
-  (ensure-directories-exist #P"/ipc-out/")
-  (clear-response)
-  (when announce
-    (announce-ready))
-  (loop
-    (handler-case (process-once)
-      (error (e)
-        (format t "mailbox poll error: ~a~%" e)
-        (finish-output)))
-    (sleep *poll-seconds*)))
-
-(serve)
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    #!/bin/sh
-set -e
-export PATH="/opt/ecl/bin:$PATH"
-export LD_LIBRARY_PATH="/opt/ecl/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-SLOT="${ACTR_SLOT:-main}"
-export ACTR_SLOT="$SLOT"
-printf "%s" "shell-start" > "/ipc-out/${SLOT}.progress"
-echo "mailbox[$SLOT]: starting Lisp-only ACT-R evaluate loop"
-exec /opt/ecl/bin/ecl -norc -load /opt/actr-mailbox/actr-mailbox.lisp
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    ®   .       ..  ©   bin ¨   include …   lib ï  ¿share                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   ©   .   ®   ..  ™   ecl ´  ‹
-ecl-config                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          ELF              ¿  4   t      4    ( & %    4   4   4   `  `           î  î  î                             ¨  ¨                    D  D                       4  4           Ã.  Ã>  Ã>  d  l           ‘.  ‘>  ‘>                 ®  ®  ®  D   D         PÂtd@   @   @   4   4         QÂtd                          RÂtdÃ.  Ã>  Ã>  4  4        /lib/ld-linux.so.2           GNU µ¸PÃõQ2!“îI6SJ˙ÏR&         GNU                              (       ¨K„¿ª„í|                                              ã              ,               n              ì              ˙              {              \              ≈              º              ±              T              Ë              F                        "   Ÿ           *  8@         __gmon_start__ _ITM_deregisterTMCloneTable _ITM_registerTMCloneTable _ecl_frs_push cl_boot si_select_package si_safe_eval ecl_init_module si_exit ecl_make_constant_base_string cl_symbols cl_env_p si_string_to_object _IO_stdin_used __libc_start_main _setjmp __cxa_finalize libecl.so.21.2 libc.so.6 _end GLIBC_2.1.3 GLIBC_2.34 GLIBC_2.0 /opt/ecl/lib/                                 si	   /     ¥ëñ   ;     ii   F      Ã>     –>     ‘?     ?     ,@     ÿ?    ‹?    ‡?    ‰?    Ë?    Ï?     @    @    @    @    @    @  	  @  
-  @     @    $@                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        SÉÏËÁ  Å√Î/  ãÉ‰ˇˇˇÖ¿tˇ–Éƒ[√ˇ≥   ˇ£       ˇ£   h    È‡ˇˇˇˇ£   h   È–ˇˇˇˇ£   h   È¿ˇˇˇˇ£   h   È∞ˇˇˇˇ£   h    È†ˇˇˇˇ£    h(   Èêˇˇˇˇ£$   h0   ÈÄˇˇˇˇ£(   h8   Èpˇˇˇˇ£,   h@   È`ˇˇˇˇ£0   hH   ÈPˇˇˇˇ£¯ˇˇˇfê        çL$É‰ˇq¸UâÂVSË¸   Å√ /  QÉÏ$â]‡ˇqˇ1ËïˇˇˇãÉˇˇˇã0â4$Ë•ˇˇˇãìÙˇˇˇ«   âu‰É¬Tâêú   â$Ë%ˇˇˇãu‰Éƒ«    Ö¿uTPPã]‡ˇ≥‡ˇˇˇj ËˇˇˇçÉ2‡ˇˇZYjPË„˛ˇˇâ$Ëˇˇˇ^XçÉ:‡ˇˇjˇPËÀ˛ˇˇZYPjËˇˇˇÉƒjPjË§˛ˇˇÉƒãE‰ÉÏã]‡Å®H  ¨   j Ëw˛ˇˇfêfêfêê1Ì^â·É‰PTRË   Å√$.  j j QVˇ≥¸ˇˇˇË…˛ˇˇÙã$√fêfêã$√fêfêfêfêfêfêË‡   Å¬Ô-  çä<   çÇ<   9»tãÇËˇˇˇÖ¿tUâÂÉÏQˇ–Éƒ…√çt& ê√ç¥&    Ë†   Å¬Ø-  UâÂSçä<   çÇ<   ÉÏ)»â√¡Ë¡˚ÿ—¯tãíÏˇˇˇÖ“t
-ÉÏPQˇ“Éƒã]¸…√ç¥&    fêUâÂSËWˇˇˇÅ√[-  ÉÏÄª<    u'ãÉ¯ˇˇˇÖ¿tÉÏˇ≥8   Ë˛ˇˇÉƒË5ˇˇˇ∆É<   ã]¸…√ç¥&    fêÈ[ˇˇˇã$√fêfêfêêËˇˇˇÅ¬ˇ,  ãD$Ö¿tâÇ@   «@    √ç¥&    ãÇ@   çí‡ˇˇâP«@     √ SÉÏË∑˛ˇˇÅ√ª,  Éƒ[√                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 @EcLtAg_exe:init_ECL_PROGRAM@ CL-USER (SI:TOP-LEVEL T)  ;0      ‡Ôˇˇx   êˇˇú   †ˇˇƒ   ÄÒˇˇL   ∞Úˇˇ∞          zR |à      ,Òˇˇ,              zR |à         `Ôˇˇ∞    FJtx ?;*2$"   @   ÏÔˇˇ          T   ¯Òˇˇ?       (   h   ‘ÔˇˇŸ    D Iu Bu|uxLut                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            ‡  ê                P           0     Ã>           –>        ı˛ˇoÏ     @       
-   ^                  Ù?     P            \          X         ˚ˇˇo   ˛ˇˇoƒ  ˇˇˇo   ˇˇoû  ˙ˇˇo                                                                     ‡  ‘>          6  F  V  f  v  Ü  ñ  ¶  ∂  ∆      ,@  GCC: (Debian 12.2.0-14+deb12u1) 12.2.0 $               ?   ‡  Ÿ           î%       "œ         '           ˙  •  p
-  k
-  	9
-  %N   ¸  	º  &&   	ã  'm   ñ  	Ö  (-   	7  )å   #int $å   	/  *4   	q  /,∞   :  	ö  0.√   f
-  	ñ
-  ò÷   ?  	⁄  ô§   %        	   ÷4   	;
-  B   	ç  a   	9  Ä   	s  §   ÄN  :  N    ;   ^  4    	w  8  ß	  R  	á	  #Ñ  å   î  4    ?   ú…  J	   x   ó  !	å   -	  "^   	â	   ’  î  Â  4     ≠  î	1l  	  	3å    ‹  	6	Î   ‚  	7	Î     	8	Î   †   	9	Î   ¡  	:	Î   à  	;	Î   w  	<	Î   W  	=	Î    ;  	@	Î   $ï  	A	Î   (r   	B	Î   ,^  	DÖ  0Ç  	Fä  4B  	Hå   8Ï  	Iå   <ÿ  	J    @â  	M-   DÀ  	NN   F•  	Oè  Gk  	Qü  H‹  	Y›   LZ   	[©  Tπ  	\≥  X  	]ä  \⁄
-  	^	È   `≠  	_
-¸   d:	  	`å   hz  	b∏  l 	±  
-Â  &l  	+  Ä  Â     ü  4     x  W   §  ∂  Æ     »  4   ' ˜   l  	œ  ç;   ñ  -  òå    $  öå   Ê	  ù   “  	ƒ  ûﬁ  	+   §+    ;  4     	æ  U   	á  t   	1  ò   	ú  ∑   	Ø  óå   	Ÿ  ò4   	”   °   	w  ¢&   	ë	   å   	F  "&   '4   (∏  Ÿ   ù  s  ì  ?  °  ‰  ï  v  û
-  	M   
-<  Ø   ˛	  §  k  O  O  ﬁ  E  …  Ø  "   ¥  !	  ˘   ˝  }
-    ã  3  ¡  [  W  Ç   o  !@  "i  #k  $Ù  %3   	”  m…  ∏  Œ  S  TCf  big G!û  
-a	  H!È  SF I!Ø  DF J!  
-x  K!S  
-)  L!A	  
-  N!ô	  
-ö  O!Î	  
-d  P!=
-  
-  R!è
-  
-«  S!&  
-@  T!  
-h  U!…  
-ﬂ  V!`  
-Ë  W!È  
-Ì  Y!d  
-≠  [!ó  
-∫  \!˘  
-.  ]!—  
-ø  ^!C  
-{  _!ï  
-`  `!H  
-†  a!µ  
-s  b!Ù  
-ç  c!>  d d!∆  
-Ç  e!	   
-à
-  p!⁄  
-+  q!0  
-	  r!ù  
-Ù   s!u   	>  ok  	  p~  É  ∏  ì  f   	˘
-  qü  §  (∏  Ø   ˇ  …˙  t  	   m  	  †   	  ñ	   	    À˙   4  S  œL  t –	   m –	  †  –	  ñ	  –	    —L   ¨	  5  ’û  t ÷	   m ÷	  †  ÷	  ñ	  ÷	  f  ◊j   ´  €È  t ‹	   m ‹	  †  ‹	  ñ	  ‹	  ≥	  ›   ]	  ‰A	  t Â	   m Â	  †  Â	  ñ	  Â	  den Ê∏  num Á∏     Íô	  t Î	   m Î	  †  Î	  ñ	  Î	  ò  Ï∏  …  Ì∏   ˛  Ò‰	  t Ú	   m Ú	  †  Ú	  ñ	  Ú	  f  Û‰	   ,  ñ  ˜6
-  t ¯	   m ¯	  †  ¯	  ñ	  ¯	  f  ˘6
-   H  `  ˝à
-  t ˛	   m ˛	  †  ˛	  ñ	  ˛	  f  ˇà
-   ü	    &  t 	   m 	  /  	  J  	  f  ∏  ¯	  ∏  ‘   ∏  j  "∏  i  #∏  ∆  $∏   Ï	  (,Á  t -	   m -	  .  -	  ˙  -	  j  .∏  Û  /∏  Ì  0∏    1∏  =  2∏  c   3∏  ’  4∏    5∏   ˙  6∏  $ Í  ä  key ã∏   f  å∏   
-  Hè5  t ê	   m ê	  ´  ê	  Ù   ê	  ø  ë%5  g  í∏  £  ì∏  8  î∏  )  ïw  	  ñw  '
-  ów  ∫
-  ò∏   H  ô∏  $  öL  (get õS  0set úS  4rem ùl  8©  †S  <l  °S  @s  ¢l  D Á  ∏  S  ∏  ∏  ∏   :  õ  l  ∏  ∏   X  *  »e  t …e  bc  j  c Ão  b8 Œt  i8 œy  b16 —~  i16 “É  b32 ’à  i32 ÷ç  b64 Ÿí  i64 ⁄ó  sf ‹ú  df ›°  lf ﬁ¶  csf ‡´  cdf ·∞  clf ‚µ  fix ‰∫  
-‹  Âø  bit Êƒ   ∏  è  É  ;    G    S     _  ,  ˙  L  j  ‰	  6
-  à
-  k  w  ß  d  Ó`  t Ò	   m Ò	  å  Ò	  	  Ò	  ˝  Ú∏  dim Ûw  €  Ùø  Á  ıq  ›  ˆß  Y  ˜ß   H  ˙È  t ˝	   m ˝	  å  ˝	  	  ˝	  ˝  ˛∏  dim ˇw  6   w  Á  q  ›  ß   ‰  d  t 		   m 		  å  		  	  		  ˝  
-∏  dim w  6  w  Á  j   Ë  ﬂ  t 	   m 	  å  	  	  	  ˝  ∏  dim w  6  w  Á  o   Y  `B>    C\   Ô  D\  D  Fq  A  GÖ  /
-  Iô  N  J≤  -
-  K«  @	  Lô  ⁄  NÍ   5  OÍ  $#  Qô  (  R˙  ,   S˙  0Ö  T˙  4  U˙  8ê  Wô  <X  Xô  @[  Yô  D∆  ZÖ  Hè
-  \Ö  L  ]Ö  P»  ^  Té  _ô  Xî  aÖ  \ w  W  ∏  W  w   &   >  q  ∏  ∏   a  ∏  Ö  ∏   v  å   ô  ∏   ä  å   ≤  ∏  å    û  «  ∏  å    ∑  w  Í  ∏  ∏  w  w   Ã  ˙  ∏   Ô  ∏    ∏  ∏   ˇ    Ñ%  *  É  C  ∏  C  W   W    áU  Z  å   s  ∏  W  É   íó  
-≠  ìÕ  
-  îk   ©  Té‰  t è	   m è	  ;	  è	  Ã  è	  ops ë‰  g  ïs  Ò  ñ∏  ˘  ó∏  ¯  ò∏  é  ôw  ∆
-  ök  ﬁ  õÈ   l  úk  (q  ùk  ,h   ûw  0Ú  ük  4¥  †Î   8◊  °∏  <'  ¢H  @$  £  D  §∏  H	  •å   L¢  ¶É  P ﬂ  k  ˘  4    ∂  ©J  t ™	   m ™	  †  ™	  ñ	  ™	  f  ´∏   Ã  4   Æ~  {   a  Ñ  ì  ê     ≤  ∑©    ∏J   ∆  π∏   â  4   º—     ˘    u	   *  √>  t ƒ	   m ƒ	  .  ƒ	  ˙  ƒ	  π   ≈!©    ∆%>  @  »∏   ~  ª  Ã⁄  t Õ	   m Õ	  ¨  Õ	  ˙  Õ	  n  Œ∏  (  œ∏  ª	  –∏  j  —∏  ™  “∏  c  ”∏   	  @÷Ô  t ◊	   m ◊	   	  ◊	  .  ◊	  
-  ŸÈ   ¿  ⁄È   ø  €e  	  ‹å   T  ›e  	  ﬁå   I  ﬂÔ  ≈	  ‡∏   j  ·∏  $`
-  ‚∏  (Ê  „w  ,    ‰%ê  0®  Â∏  4  Ê∏  8^  Á∏  < ƒ  o  ã  t 	   m 	  A  	  ˙  	  j  ∏  Œ  ∏  ¿  r    ì  g  ∏  q  ∏   Ù  ã  w  $ÍH  t Î	   m Î	  †  Î	  ñ	  Î	  j  Ï∏  {  Ì∏  ¿  Ór  ®  w  ’
-  ÒÎ   ø  Ú∏  g  Û∏  q  Ù∏    \  ˜µ  t ¯	   m ¯	  †  ¯	  ñ	  ¯	  ’
-  ˘∏  lex ˙∏  ¿  ˚r   ú  ˛>  t ˇ	   m ˇ	  A  ˇ	  ˙  ˇ	  j   ∏  Œ  ∏  ¿  r  g  ∏  q  ∏   â  «  t 	   m 	  A  	  ˙  	  env ∏  Œ  ∏  ¿   r  g  %∏  q  &∏   ¥  X   c Y   uc Z&   b [  ub \;  i ]å   ui ^4   s _m   us `-   l a÷   ul b;   i8 d  u8 e;  i16 h  u16 iG  i32 l   u32 mS  i64 p,  u64 q_  ll t∞   ull u√   l2 v   pv xÈ   pc yÎ   o z∏  f {˙  d |L  lf }j  csf ‰	  cdf Ä6
-  clf Åà
-   ;   0  4    '  Öù  t Ü	   m Ü	  †  Ü	  ñ	  Ü	  tag á∏  	  àw  ø  âÎ    ›  å  t ç	   m ç	  †  ç	  ñ	  ç	  ˝  ée  %  èe  	  êw  env ëp   )  ∏p  ·   ì    }  w  º  ø   4  ∏  ·  ∏  Œ  'w  ú  (w  ˝  )e  ‡  *e  !
-  +e   6  5w  $·  6w  (È  7˜   ,É  8˜   0W  9˜   4√  @K!  8Ø  Gw  <
-  Hw  @a  I•!  D§  J•!  H#  K•!  L‘  L•!  PÁ  Mw  TX
-  Uw  XF  Vw  \/  Ww  `ö  XÎ   dÄ  YÎ   h¥  \Î   li  c∏  p-  f!Ø!  tÜ  n¥!  x∞  p∏  Ñº  t&˘!  à√   uÈ   å≠
-  {"  êÖ  |"  î≈  Äw  ò  Å"  ú∏  Ç"  †ä  É "  §  áå   ®A  ã∏  ¨   å∏  ∞g	  èÈ   ¥   8  î∆  t ï	   m ï	  †  ï	  ñ	  ï	  f  ñ∏   S	  ú	   t ù	   m ù	  †  ù	  ñ	  ù	   ~   Æ   t 	   m 	  ®
-  	  ˙  	  è
-  w  u  ∏  ¿  r  R  ∏  u  e  X  w  R  w   	Ù  p  Æ   ∏  œ   4   ? ÿ	  P˜     Q∏   f  R∏   œ   I  ˙K!  ≈	  ˚K!   4  ¸∏  ò   ˝∏  ‹  ˛w  bds ˇw   ¸   ª  ¨*•!  •  +…      ,∏  úÁ
-  -w  †9  .’"  §Û  /w  ® P!  K  ™!  ∏  ƒ!  4    ∏  ñ˘!  n  ó∏     ò∏  B
-  ô∏   ƒ!  %  ˛!  •  "  "  «  "  *∏  ßÆ   +7	å"  j  8»   Ω  9»  fun :È   A  ;å   ™  <å   f  =∏   6∞"  
-  >-"  
-ø  ?è
-     @å"  ∞"  »"  , -c  A&Ω"  F   K!  Ÿ  0•!  .^  Ã∏  #  f   —  e∏  )#  f  ∏  ∏   "   ∏  F#  f  ∏   c  1∏  ]#  ∏   π  õ∏  y#  »  k   ò  !∏  ï#  ∏  ˙   /Ò  -å   ´#  ´#   î  1   2‚"  «#  Æ    ø  Ìå   „#  å   „#   Î   01  3å   ‡  Ÿ   úÎ$  1”  3
-å   ë 2  3„#           ÿ$    6	∫   /   +   	  6	‚"  C   A   ∞  6	å   N   L      º$  –
-  9»  Y   W     ;∏  m  ]#  u  F#  Ö  ]#  è  )#  ú  #     ∞#  ;  ï#  ]  y#     «#  π  Ô"   3f  /%  4à
-  !∏  5Õ  ∏  4@  6  +∏  ≈	  +&∏    7Î$    ?   ú ¯$  m   g   8Î$           ¯$  Ü   Ñ   9%  '     !%  í   ê   !"%  û   ú        :;9I8   :;9I8   !I   :;9I8   :!;9I  (    I   :!;9I8  	 :;9I  
- :;9I  :;9   :;9I8  $ >  :;9  I  'I  ! I/  H }  .?:;9'I<   <      :;9I  & I  4 :!;9I∑B  :!;9!  '  4 :!;9I  :;9!	  :;9!	  >!!I:!;9!  U    1∑B  !4 1∑B  "%U  #$ >  $5 I  %   & :;9  '>I:;9  (I  ):;9  *4 :;9I?<  +:;9  ,!   -4 :;9I?<  ..?:;9'Iá<  /.?:;9'I<  0.?:;9'I@z  1 :;9I  2 :;9I∑B  3.?:;9'   4 :;9I  54 :;9I  6  7.1@z  81R∏BXYW  91   A    ç   ˚         &   G   n   ï   ¢   æ             ƒ   Ã   ’   „      ˘            $  3  <  E  P     	y¨QKj*urÇ	"f		êt  ‡  3	J	ªüÇÇ∫∫Ç<<fL$	b/!
-(	=e	wû
- cfuns frs_val size_t clear_output t_stream mpz_t _ecl_frs_push __jmp_buf_tag t_csfloat _IO_codecvt uses byte_size _IO_save_end packages_to_be_created_p lex_env _IO_write_base t_clfloat read_case default_sigmask ecl_character disable_interrupts weak t_pathname write_byte8 clear_input cl_eformat_encoder cs_max_size _IO_save_base data_text cl_lispunion ecl_clfloat int0 int1 t_longfloat _chain _cur_column t_doublefloat generic_test own_process __uint8_t dispatch mp_limb_t t_start bds_limit_size signal_queue displaced descriptor entry_fixed _IO_marker entries main fillp t_cdfloat ecl_ihs_ptr slotds rank error ecl_array pending_interrupt cs_limit ecl_readtable_case stack_limit_size _IO_FILE _IO_wide_data __mpz_struct si_safe_eval last_code ecl_string frs_sp unsigned char _freeres_list trap_fpe_bits _mp_size c_env FREE generic_hash t_string write_char ecl_file_ops value _IO_lock_t ecl_base_char __uint16_t input_p ecl_init_module source t_bitvector ecl_pathname set_position usedby _IO_read_ptr bds_org object0 object1 cl_objectfn format_table get_position ecl_foreign t_cclosure cl_narg cs_limit_size temp_data _markers file set_unsafe ecl_bytecodes slot_cache cat_multiple_escape frs_top logical buffer ecl_frame ffi_args_limit nlj_fr dims stack_top ecl_hashtable_entry ecl_csfloat frs_limit_size cat_constituent gencomplex function shadowings ecl_vector ecl_doublefloat si_select_package slots cat_whitespace ffi_values_ptrs __uint64_t _ffi_type cl_fixnum ecl_make_constant_base_string format t_vector self _flags2 cl_env_ptr ecl_singlefloat force_output _IO_read_base ecl_array_data frs_ihs read_byte cl_compiler_env interactive_p string_pool clas _unused2 bds_top t_cfunfixed __mask_was_saved code_size ecl_readtable_entry element_type argc _old_offset t_singlefloat last_op external argv syntax_type ffi_types t_cfun ecl_cache __uint32_t long long int complex double bds_limit cat_terminating file_position internal _IO_write_end ecl_cdfloat eof_char ecl_bignum ecl_random t_instance closed cl_object ecl_stack_frame local_nicknames t_bytecodes ecl_codeblock ecl_symbol si_string_to_object bds_size t_bignum threshold class_stamp si_exit init_ECL_PROGRAM _IO_buf_base cat_non_terminating real t_list t_symbol __pad5 t_random translation imag stack_size ecl_frame_ptr frame_id current byte_stack __frame _flags temp_data_size t_readtable __saved_mask _mode peek_char __jmpbuf ecl_dummy ecl_ratio fault_address ecl_case_preserve __jmp_buf bool padding2 complex long double big_num directory next self_destruct ecl_bds_frame _mp_d ecl_package gfdef t_last_number handle ecl_hashtable stack_limit unread_char __int8_t signal_queue_spinlock cs_size links long long unsigned int t_bclosure cblock length __off_t t_complex isgf method_cache rehash_size last_char lisp_code _freeres_buf frs_bds_top_index cl_objectfn_fixed factor refs ecl_complex listen ecl_readtable ecl_weak_pointer ecl_ihs_frame t_codeblock version t_other rem_unsafe ecl_instance __int16_t _IO_backup_base _shortbuf frs_size ecl_interrupt_struct Cblock plist __off64_t ecl_base_string t_contiguous init nicknamedby cl_symbol_initializer device stype ecl_long_float write_byte t_array _IO_buf_end cl_symbols host t_character __the_env ecl_cclosure short int padding1 get_unsafe ecl_ffi_values ihs_top _vtable_offset read_vector cfuns_size _setjmp ecl_case_downcase cl_env_struct cl_eformat_decoder complex float __val t_weak_pointer t_hashtable t_structure sync_lock __int64_t definition big_register cat_single_escape frs_jmpbuf __ecl_frs_push_result hpack ecl_chattrib cl_index _IO_read_end read_byte8 padding DFVAL ecl_case_upcase SFVAL ecl_case_invert locked write_vector _fileno dynamic _Float128 ecl_bclosure t_end ecl_cfunfixed nvalues finish_output t_fixnum ecl_cfun short unsigned int cl_env_p _IO_write_ptr GNU C17 12.2.0 -mtune=generic -march=i686 -g -O2 -fPIC -fasynchronous-unwind-tables frs_limit _mp_alloc __int32_t packages_to_be_created output_p frs_org cname t_frame __sigset_t t_foreign elttype close cs_org t_ratio ecl_stream cs_barrier cl_boot eclinit7ST5XQ.c /tmp/ecl-21.2.1/build /usr/include/i386-linux-gnu/bits /usr/lib/gcc/i686-linux-gnu/12/include /usr/include/i386-linux-gnu/bits/types /usr/include /usr/include/i386-linux-gnu ./ecl types.h stddef.h stdint-intn.h __sigset_t.h setjmp.h struct___jmp_buf_tag.h struct_FILE.h gmp.h stdint-uintn.h config.h object.h external.h stacks.h £               ‡   ë*q*Ÿë        +V+¶ud     P  A  
-P  e  :.   ü          !ë !.P.?ë     0ü  '  0ü  '  P 1            óùß ]   B   ?‡  Ÿ                                Òˇ	   Ã                    Òˇ#   4@       ,            Òˇ7            9   @        L   ê        b   0@       n   –>        ï   ‡        °   Ã>        ,            Òˇ¿   0!                     ÒˇŒ   @          ·   Ù?        ˜   ‘>        ü  (@              ?     £  ¿  ,       Â       '              6           =  0       C              _          n             v              ê             ù  (@        ™             »             ⁄             Í             ¸          0@         ,@       +             ?             H  0@        T             _  8@        d             l  0@        s             ê             û          "   π  ‡  Ÿ     æ           Scrt1.o __abi_tag eclinit7ST5XQ.c Cblock.0 crtstuff.c deregister_tm_clones __do_global_dtors_aux completed.0 __do_global_dtors_aux_fini_array_entry frame_dummy __frame_dummy_init_array_entry __FRAME_END__ __GNU_EH_FRAME_HDR _GLOBAL_OFFSET_TABLE_ _DYNAMIC init_ECL_PROGRAM __x86.get_pc_thunk.dx __gmon_start__ _fp_hw _fini _ITM_deregisterTMCloneTable _IO_stdin_used si_exit _ITM_registerTMCloneTable si_safe_eval __data_start ecl_make_constant_base_string _setjmp@GLIBC_2.0 ecl_init_module si_select_package __x86.get_pc_thunk.bx __TMC_END__ __dso_handle si_string_to_object cl_env_p __bss_start cl_symbols _end cl_boot _edata __libc_start_main@GLIBC_2.34 _ecl_frs_push __cxa_finalize@GLIBC_2.1.3 main _init  .symtab .strtab .shstrtab .interp .note.gnu.build-id .note.ABI-tag .gnu.hash .dynsym .dynstr .gnu.version .gnu.version_r .rel.dyn .rel.plt .init .plt.got .text .fini .rodata .eh_frame_hdr .eh_frame .init_array .fini_array .dynamic .got.plt .data .bss .comment .debug_aranges .debug_info .debug_abbrev .debug_line .debug_str .debug_line_str .debug_loclists .debug_rnglists                                                     î  î                    #         ®  ®  $                  6         Ã  Ã                     D   ˆˇˇo   Ï  Ï  $                N             0              V         @  @  ^                 ^   ˇˇˇo   û  û  &                k   ˛ˇˇo   ƒ  ƒ  @                z   	          X                É   	   B   \  \  P               å                                  á               ∞                 í         –  –                   õ         ‡  ‡  O                 °         0  0                    ß                 ?                  Ø         @   @   4                  Ω         t   t   ¿                  «         Ã>  Ã.                   ”         –>  –.                   ﬂ         ‘>  ‘.                  ñ         ‘?  ‘/                    Ë         Ù?  Ù/  4                 Ò         (@  (0                    ˜         0@  00                    ¸      0       00  '                              W0  (                               0  ò%                               V  E                 .             \Y  E                 :     0       °Z  «                E     0       hj  Y                U             ¡k  ß                  e             hl  5                                †l  0  $            	              –o  ƒ                               îr  u                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     #!/bin/sh
-# bin/ecl-config.pre.  Generated from ecl-config by configure.
-
-usage()
-{
-  cat <<EOF
-Usage: $0 [OPTIONS] [LIBS]
-Options: 
-	[--cflags]
-	[--libs|--ldflags]
-Libs:
-	cmp
-EOF
-}
-
-LDFLAGS="-lecl"
-for i in $*; do
-  case $i in
-    --cflags|-c)
-      echo_cflags=yes
-      ;;
-    --libs|--ldflags|-l)
-      echo_ldflags=yes
-      ;;
-    cmp)
-      LDFLAGS="$LDFLAGS -lcmp"
-      ;;
-    *)
-      usage 1 >&2
-      ;;
-    esac;
-done
-
-if test "$echo_cflags" = "yes"; then
-  echo "-Dlinux   -I/opt/ecl/include"
-fi
-
-if test "$echo_ldflags" = "yes"; then
-  echo "-Wl,--rpath,/opt/ecl/lib -L/opt/ecl/lib $LDFLAGS      -lgc -ldl -lm  "
-fi
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         ¨   .   ®   ..  ≠  Ëecl                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             ≠   .   ¨   ..  Æ   bytecodes.h Ø   cache.h ∞   config-internal.h   ±   config.h≤   configpre-int.h ≥   configpre.h ¥   cons.h  µ   cs.h∂   	ecl-cmp.h   ∑   	ecl-inl.h   ∏   ecl.h   π   ecl_atomics.h   ∫   
-external.h  ª   gc  Ω   impl¬   
-internal.h  √   legacy.hƒ   number.h≈   object.h∆   page.h  «   stack-resize.h  »  hstacks.h                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        /* -*- Mode: C; c-basic-offset: 8; indent-tabs-mode: nil -*- */
-/* vim: set filetype=c tabstop=8 shiftwidth=4 expandtab: */
-
-/**********************************************************************
- ***
- ***  IMPORTANT: ANY CHANGE IN THIS FILE MUST BE MATCHED BY
- ***             APPROPRIATE CHANGES IN THE INTERPRETER AND COMPILER
- ***             IN PARTICULAR, IT MAY HURT THE THREADED INTERPRETER
- ***             CODE.
- **********************************************************************/
-/*
- * See ecl/src/c/interpreter.d for a detailed explanation of all opcodes
- */
-enum {
-  OP_NOP,
-  OP_QUOTE,
-  OP_ENDP,
-  OP_CONS,
-  OP_CAR,
-  OP_CDR,
-  OP_LIST,
-  OP_LISTA,
-  OP_INT,
-  OP_PINT,
-  OP_VAR,
-  OP_VARS,
-  OP_PUSH,
-  OP_PUSHV,
-  OP_PUSHVS,
-  OP_PUSHQ,
-  OP_CALLG1,
-  OP_CALLG2,
-  OP_CALL,
-  OP_CALLG,
-  OP_FCALL,
-  OP_MCALL,
-  OP_POP,
-  OP_POP1,
-  OP_POPREQ,
-  OP_POPOPT,
-  OP_NOMORE,
-  OP_POPREST,
-  OP_PUSHKEYS,
-  OP_EXIT,
-  OP_FLET,
-  OP_LABELS,
-  OP_LFUNCTION,
-  OP_FUNCTION,
-  OP_CLOSE,
-  OP_GO,
-  OP_RETURN,
-  OP_THROW,
-  OP_JMP,
-  OP_JNIL,
-  OP_JT,
-  OP_JEQL,
-  OP_JNEQL,
-  OP_UNBIND,
-  OP_UNBINDS,
-  OP_BIND,
-  OP_PBIND,
-  OP_VBIND,
-  OP_BINDS,
-  OP_PBINDS,
-  OP_VBINDS,
-  OP_SETQ,
-  OP_SETQS,
-  OP_PSETQ,
-  OP_PSETQS,
-  OP_VSETQ,
-  OP_VSETQS,
-  OP_BLOCK,
-  OP_DO,
-  OP_CATCH,
-  OP_FRAME,
-  OP_TAGBODY,
-  OP_EXIT_TAGBODY,
-  OP_EXIT_FRAME,
-  OP_PROTECT,
-  OP_PROTECT_NORMAL,
-  OP_PROTECT_EXIT,
-  OP_PROGV,
-  OP_EXIT_PROGV,
-  OP_PUSHVALUES,
-  OP_POPVALUES,
-  OP_PUSHMOREVALUES,
-  OP_VALUES,
-  OP_VALUEREG0,
-  OP_NTHVAL,
-  OP_NIL,
-  OP_NOT,
-  OP_PUSHNIL,
-  OP_CSET,
-  OP_STEPIN,
-  OP_STEPCALL,
-  OP_STEPOUT,
-  OP_MAXOPCODES = 128,
-  OP_OPCODE_SHIFT = 7
-};
-
-#define MAX_OPARG 0x7FFF
-typedef int16_t cl_oparg;
-
-typedef int16_t cl_opcode;
-# define OPCODE_SIZE 1
-# define OPARG_SIZE 1
-# define READ_OPCODE(v) v[0]
-# define READ_OPARG(v)  v[0]
-# define GET_OPARG(r,v) { r = *(v++); }
-
-#define GET_OPCODE(v) *((v)++)
-#define GET_DATA(r,v,data) { \
-        cl_oparg ndx; \
-        GET_OPARG(ndx, v); \
-        r = data[ndx]; \
-}
-#define GET_DATA_PTR(r,v,data) { \
-        cl_oparg ndx; \
-        GET_OPARG(ndx, v); \
-        r = data+ndx; \
-}
-#define GET_LABEL(pc,v) { \
-        pc = (v) + READ_OPARG(v); \
-        v += OPARG_SIZE; \
-}
-
-/**********************************************************************
- * THREADED INTERPRETER CODE
- *
- * By using labels as values, we can build a variant of the
- * interpreter code that leads to better performance because (i) it
- * saves a range check on the opcode size and (ii) each opcode has a
- * dispatch instruction at the end, so that the processor may better
- * predict jumps.
- *
- * NOTE: We cannot use this in Solaris because GCC erroneously produces
- * relocation tables.
- */
-#if (defined(__GNUC__) && !defined(__STRICT_ANSI__) && !defined(__clang__) && !defined(__llvm__))
-#define ECL_THREADED_INTERPRETER
-# if defined(__sun__) && (ECL_FIXNUM_BITS > 32)
-#  undef ECL_THREADED_INTERPRETER
-# endif
-#endif
-
-#ifdef ECL_THREADED_INTERPRETER
-#define BEGIN_SWITCH \
-        THREAD_NEXT;
-#define CASE(name) \
-        LBL_##name:
-#define THREAD_NEXT \
-        goto *(&&LBL_OP_NOP + offsets[GET_OPCODE(vector)])
-#else
-#define BEGIN_SWITCH \
-        BEGIN: \
-        switch (GET_OPCODE(vector))
-#define THREAD_NEXT \
-        goto BEGIN
-#define CASE(name) \
-        case name:
-#endif
-
-#if !defined(ECL_THREADED_INTERPRETER)
-#define ECL_OFFSET_TABLE
-#else
-#define ECL_OFFSET_TABLE \
-        static const int offsets[] = {\
-  &&LBL_OP_NOP - &&LBL_OP_NOP,\
-  &&LBL_OP_QUOTE - &&LBL_OP_NOP,\
-  &&LBL_OP_ENDP - &&LBL_OP_NOP,\
-  &&LBL_OP_CONS - &&LBL_OP_NOP,\
-  &&LBL_OP_CAR - &&LBL_OP_NOP,\
-  &&LBL_OP_CDR - &&LBL_OP_NOP,\
-  &&LBL_OP_LIST - &&LBL_OP_NOP,\
-  &&LBL_OP_LISTA - &&LBL_OP_NOP,\
-  &&LBL_OP_INT - &&LBL_OP_NOP,\
-  &&LBL_OP_PINT - &&LBL_OP_NOP,\
-  &&LBL_OP_VAR - &&LBL_OP_NOP,\
-  &&LBL_OP_VARS - &&LBL_OP_NOP,\
-  &&LBL_OP_PUSH - &&LBL_OP_NOP,\
-  &&LBL_OP_PUSHV - &&LBL_OP_NOP,\
-  &&LBL_OP_PUSHVS - &&LBL_OP_NOP,\
-  &&LBL_OP_PUSHQ - &&LBL_OP_NOP,\
-  &&LBL_OP_CALLG1 - &&LBL_OP_NOP,\
-  &&LBL_OP_CALLG2 - &&LBL_OP_NOP,\
-  &&LBL_OP_CALL - &&LBL_OP_NOP,\
-  &&LBL_OP_CALLG - &&LBL_OP_NOP,\
-  &&LBL_OP_FCALL - &&LBL_OP_NOP,\
-  &&LBL_OP_MCALL - &&LBL_OP_NOP,\
-  &&LBL_OP_POP - &&LBL_OP_NOP,\
-  &&LBL_OP_POP1 - &&LBL_OP_NOP,\
-  &&LBL_OP_POPREQ - &&LBL_OP_NOP,\
-  &&LBL_OP_POPOPT - &&LBL_OP_NOP,\
-  &&LBL_OP_NOMORE - &&LBL_OP_NOP,\
-  &&LBL_OP_POPREST - &&LBL_OP_NOP,\
-  &&LBL_OP_PUSHKEYS - &&LBL_OP_NOP,\
-  &&LBL_OP_EXIT - &&LBL_OP_NOP,\
-  &&LBL_OP_FLET - &&LBL_OP_NOP,\
-  &&LBL_OP_LABELS - &&LBL_OP_NOP,\
-  &&LBL_OP_LFUNCTION - &&LBL_OP_NOP,\
-  &&LBL_OP_FUNCTION - &&LBL_OP_NOP,\
-  &&LBL_OP_CLOSE - &&LBL_OP_NOP,\
-  &&LBL_OP_GO - &&LBL_OP_NOP,\
-  &&LBL_OP_RETURN - &&LBL_OP_NOP,\
-  &&LBL_OP_THROW - &&LBL_OP_NOP,\
-  &&LBL_OP_JMP - &&LBL_OP_NOP,\
-  &&LBL_OP_JNIL - &&LBL_OP_NOP,\
-  &&LBL_OP_JT - &&LBL_OP_NOP,\
-  &&LBL_OP_JEQL - &&LBL_OP_NOP,\
-  &&LBL_OP_JNEQL - &&LBL_OP_NOP,\
-  &&LBL_OP_UNBIND - &&LBL_OP_NOP,\
-  &&LBL_OP_UNBINDS - &&LBL_OP_NOP,\
-  &&LBL_OP_BIND - &&LBL_OP_NOP,\
-  &&LBL_OP_PBIND - &&LBL_OP_NOP,\
-  &&LBL_OP_VBIND - &&LBL_OP_NOP,\
-  &&LBL_OP_BINDS - &&LBL_OP_NOP,\
-  &&LBL_OP_PBINDS - &&LBL_OP_NOP,\
-  &&LBL_OP_VBINDS - &&LBL_OP_NOP,\
-  &&LBL_OP_SETQ - &&LBL_OP_NOP,\
-  &&LBL_OP_SETQS - &&LBL_OP_NOP,\
-  &&LBL_OP_PSETQ - &&LBL_OP_NOP,\
-  &&LBL_OP_PSETQS - &&LBL_OP_NOP,\
-  &&LBL_OP_VSETQ - &&LBL_OP_NOP,\
-  &&LBL_OP_VSETQS - &&LBL_OP_NOP,\
-  &&LBL_OP_BLOCK - &&LBL_OP_NOP,\
-  &&LBL_OP_DO - &&LBL_OP_NOP,\
-  &&LBL_OP_CATCH - &&LBL_OP_NOP,\
-  &&LBL_OP_FRAME - &&LBL_OP_NOP,\
-  &&LBL_OP_TAGBODY - &&LBL_OP_NOP,\
-  &&LBL_OP_EXIT_TAGBODY - &&LBL_OP_NOP,\
-  &&LBL_OP_EXIT_FRAME - &&LBL_OP_NOP,\
-  &&LBL_OP_PROTECT - &&LBL_OP_NOP,\
-  &&LBL_OP_PROTECT_NORMAL - &&LBL_OP_NOP,\
-  &&LBL_OP_PROTECT_EXIT - &&LBL_OP_NOP,\
-  &&LBL_OP_PROGV - &&LBL_OP_NOP,\
-  &&LBL_OP_EXIT_PROGV - &&LBL_OP_NOP,\
-  &&LBL_OP_PUSHVALUES - &&LBL_OP_NOP,\
-  &&LBL_OP_POPVALUES - &&LBL_OP_NOP,\
-  &&LBL_OP_PUSHMOREVALUES - &&LBL_OP_NOP,\
-  &&LBL_OP_VALUES - &&LBL_OP_NOP,\
-  &&LBL_OP_VALUEREG0 - &&LBL_OP_NOP,\
-  &&LBL_OP_NTHVAL - &&LBL_OP_NOP,\
-  &&LBL_OP_NIL - &&LBL_OP_NOP,\
-  &&LBL_OP_NOT - &&LBL_OP_NOP,\
-  &&LBL_OP_PUSHNIL - &&LBL_OP_NOP,\
-  &&LBL_OP_CSET - &&LBL_OP_NOP,\
-  &&LBL_OP_STEPIN - &&LBL_OP_NOP,\
-  &&LBL_OP_STEPCALL - &&LBL_OP_NOP,\
-  &&LBL_OP_STEPOUT - &&LBL_OP_NOP };
-#endif
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   /* -*- Mode: C; c-basic-offset: 8; indent-tabs-mode: nil -*- */
-/* vim: set filetype=c tabstop=8 shiftwidth=4 expandtab: */
-
-/*
-    cache.h -- thread-local cache for a variety of operations
-*/
-/*
-    Copyright (c) 2011, Juan Jose Garcia Ripoll.
-
-    ECL is free software; you can redistribute it and/or
-    modify it under the terms of the GNU Library General Public
-    License as published by the Free Software Foundation; either
-    version 2 of the License, or (at your option) any later version.
-
-    See file '../Copyright' for full details.
-*/
-
-#ifndef ECL_CACHE_H
-#define ECL_CACHE_H
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-typedef struct ecl_cache {
-        cl_object keys;
-        cl_object table;
-        cl_index generation;
-#ifdef ECL_THREADS
-        cl_object clear_list;
-#endif
-} *ecl_cache_ptr;
-
-typedef struct ecl_cache_record {
-        cl_object key; /* vector[ndx] */
-        cl_object value; /* vector[ndx+1] */
-        cl_object gen; /* vector[ndx+2] */
-} *ecl_cache_record_ptr;
-
-extern ecl_cache_ptr ecl_make_cache(cl_index key_size, cl_index cache_size);
-extern ecl_cache_record_ptr ecl_search_cache(ecl_cache_ptr cache);
-extern void ecl_cache_remove_one(ecl_cache_ptr cache, cl_object first_key);
-
-#ifdef __cplusplus
-}
-#endif
-
-
-#endif /* !ECL_CACHE_H */
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 /* ecl/config-internal.h.  Generated from configpre-int.h by configure.  */
-/* -*- Mode: C; c-basic-offset: 8; indent-tabs-mode: nil -*- */
-/* vim: set filetype=c tabstop=8 shiftwidth=4 expandtab: */
-
-/*
-    config-internal.h.in -- Template configuration file (not exported options).
-
-    Copyright (c) 1990, Giuseppe Attardi.
-    Copyright (c) 2001, Juan Jose Garcia Ripoll.
-
-    See top-level file 'LICENSE' for license details.
-*/
-
-/* -------------------------------------------------------------------- *
- *      BUILD OPTIONS WHICH NEED NOT BE EXPORTED                        *
- * -------------------------------------------------------------------- */
-
-/*
- * FEATURES LINKED IN:
- */
-
-/* Define this if you want a runtime version only without compiler      */
-/* #undef RUNTIME */
-/* Profile tool                                                         */
-/* #undef PROFILE */
-/* Program Development Environment                                      */
-/* #undef PDE */
-
-/* Allow loading dynamically linked code                                */
-#define ENABLE_DLOPEN 1
-
-/* Undefine this if you do not want ECL to check for circular lists     */
-#define ECL_SAFE
-
-/* Activate Boehm-Weiser incremental garbage collector                  */
-/* #undef GBC_BOEHM_GENGC */
-
-/* Activate Boehm-Weiser precise garbage collector                      */
-/* #undef GBC_BOEHM_PRECISE */
-
-/* Weak hash tables need the garbage collector and weak pointers        */
-#ifdef GBC_BOEHM
-#define ECL_WEAK_HASH
-#endif
-
-/*
- * SYSTEM FEATURES:
- */
-
-/* Most significant byte first                                          */
-/* #undef WORDS_BIGENDIAN */
-/* Has <sys/resource.h>                                                 */
-#define HAVE_SYS_RESOURCE_H /**/
-#define HAVE_ULIMIT_H 1
-/* High precision timer                                                 */
-#define HAVE_NANOSLEEP 1
-/* Float version if isnan()                                             */
-/* #undef HAVE_ISNANF */
-/* float.h for epsilons, maximum real numbers, etc			*/
-#define HAVE_FLOAT_H 1
-/* select()								*/
-#ifndef NACL
-#define HAVE_SELECT 1
-#endif
-#define HAVE_SYS_SELECT_H 1
-#define HAVE_SYS_IOCTL_H 1
-/* putenv() or setenv()							*/
-#define HAVE_SETENV 1
-#define HAVE_PUTENV 1
-/* times() and sys/times.h						*/
-#ifndef NACL
-#define HAVE_TIMES 1
-#endif
-/* gettimeofday() and sys/time.h					*/
-#define HAVE_GETTIMEOFDAY 1
-/* getrusage() and sys/resource.h					*/
-#ifndef NACL
-#define HAVE_GETRUSAGE 1
-#endif
-/* user home directory, user name, etc...				*/
-/* #undef HAVE_PW_H */
-/* symbolic links and checking their existence				*/
-#ifndef NACL
-#define HAVE_LSTAT 1
-#endif
-/* safe creation of temporary files					*/
-#define HAVE_MKSTEMP 1
-/* timer for userland threads						*/
-#define HAVE_ALARM 1
-/* filesytem                                                            */
-#define HAVE_DIRENT_H 1
-/* dynamic linking of libraries                                         */
-#define HAVE_DLFCN_H 1
-#define HAVE_LINK_H 1
-/* #undef HAVE_MACH_O_DYLD_H */
-/* POSIX signals							*/
-#ifndef NACL
-#define HAVE_SIGPROCMASK 1
-#endif
-/* isatty() checks whether a file is connected to a			*/
-#define HAVE_ISATTY 1
-/* do we want to have signed zeros                                      */
-#define ECL_SIGNED_ZERO /**/
-/* has support for large files                                          */
-#define HAVE_FSEEKO 1
-/* the tzset() function gets the current time zone                      */
-#define HAVE_TZSET 1
-/* several floating point functions (ISO C99)                           */
-#define HAVE_EXPF 1
-#define HAVE_LOGF 1
-#define HAVE_SQRTF 1
-#define HAVE_COSF 1
-#define HAVE_SINF 1
-#define HAVE_TANF 1
-#define HAVE_SINHF 1
-#define HAVE_COSHF 1
-#define HAVE_TANHF 1
-#define HAVE_FLOORF 1
-#define HAVE_CEILF 1
-#define HAVE_FABSF 1
-#define HAVE_FREXPF 1
-#define HAVE_LDEXPF 1
-#define HAVE_LOG1P 1
-#define HAVE_LOG1PF 1
-#define HAVE_LOG1PL 1
-/* #undef HAVE_COPYSIGNF */
-#define HAVE_COPYSIGN 1
-/* #undef HAVE_COPYSIGNL */
-/* whether we have sched_yield() that gives priority to other threads   */
-#define HAVE_SCHED_YIELD 1
-/* whether we have a working sem_init()                                 */
-/* #undef HAVE_SEM_INIT */
-/* whether we have read/write locks                                     */
-/* #undef HAVE_POSIX_RWLOCK */
-/* uname() for system identification                                    */
-#define HAVE_UNAME 1
-#define HAVE_UNISTD_H 1
-#define HAVE_SYS_WAIT_H 1
-#define HAVE_SYS_MMAN_H /**/
-/* size of long long                                                    */
-#define ECL_LONG_LONG_BITS 64
-/* existence of char **environ                                          */
-#define HAVE_ENVIRON /**/
-/* existence of pointer -> function name functions                      */
-#define HAVE_BACKTRACE 1
-#define HAVE_BACKTRACE_SYMBOLS 1
-#define HAVE_SCHED_H 1
-#define HAVE_SYSTEM 1
-
-/* what characters are used to mark beginning of new line               */
-/* #undef ECL_NEWLINE_IS_CRLF */
-/* #undef ECL_NEWLINE_IS_LFCR */
-
-/*
- * PARAMETERS:
- */
-
-/*
- * Memory limits for the old garbage collector.
- */
-#define LISP_PAGESIZE   2048    /* Page size in bytes                   */
-#define MAXPAGE 65536           /* Maximum Memory Size                  */
-
-/* We allocate a number of strings in a pool which is used to speed up reading */
-#define ECL_MAX_STRING_POOL_SIZE        10
-#define ECL_BUFFER_STRING_SIZE          4192
-
-/*
- * Macros that depend on these system features.
- */
-#if defined(sparc) || defined(i386) || defined(mips)
-#  define       stack_align(n)  (((n) + 0x7) & ~0x7)
-#else
-#  define       stack_align(n)  (((n) + 03) & ~03)
-#endif
-
-/* #undef FILE_CNT */
-#if 1 == 1
-#  define FILE_CNT(fp)  ((fp)->_IO_read_end - (fp)->_IO_read_ptr)
-#endif
-#if 1 == 2
-#  define FILE_CNT(fp)  ((fp)->_r)
-#endif
-#if 1 == 3
-#  define FILE_CNT(fp)  ((fp)->_cnt)
-#endif
-
-#if defined(cygwin) || defined(ECL_MS_WINDOWS_HOST)
-#  define IS_DIR_SEPARATOR(x) ((x=='/')||(x=='\\'))
-#  define DIR_SEPARATOR         '/'
-#  define PATH_SEPARATOR        ';'
-#else
-#  define IS_DIR_SEPARATOR(x) (x=='/')
-#  define DIR_SEPARATOR '/'
-#  define PATH_SEPARATOR        ':'
-#endif
-
-#define ECL_ARCHITECTURE "X86_64"
-
-#ifdef ECL_AVOID_FPE_H
-# define ecl_detect_fpe()
-#else
-# include "arch/fpe_x86.c"
-#endif
-
-#ifdef ECL_INCLUDE_MATH_H
-# include <math.h>
-# ifdef _MSC_VER
-/* #  undef complex */
-#  define signbit(x) (copysign(1.0,(x)))
-# endif
-# ifndef isfinite
-#  error "Function isfinite() is missing"
-# endif
-# ifndef signbit
-#  ifndef ECL_SIGNED_ZERO
-#   define signbit(x) ((x) < 0)
-#  else
-#   ifdef HAVE_COPYSIGN
-#    define signbit(x) (copysign(1.0,(x)) < 0)
-#   else 
-     /* Fall back to no signed zero */
-#    undef \
-     ECL_SIGNED_ZERO
-#    define signbit(x) ((x) < 0)
-#   endif
-#  endif
-# endif
-/*
- * GCC fails to compile the following code
- * if (f == 0.0) { if (signbit(f)) ... }
- */
-# if defined(__sun__) && defined(__GNUC__)
-#  undef \
-   signbit /* Avoid autoconf removing this */
-#  define signbit(x) (copysign(1.0,(x)) < 0)
-# endif
-#endif
-
-#if defined(HAVE_LIBFFI) && defined(ECL_INCLUDE_FFI_H)
-#include "ffi.h"
-#endif
-
-/* Can we determine and set the stack size at runtime? */
-#define ECL_CAN_SET_STACK_SIZE /**/
-
-#if defined(ECL_CAN_SET_STACK_SIZE)
-#define ECL_DEFAULT_C_STACK_SIZE 0 /* Use the stack size provided by the OS */
-#else
-#define ECL_DEFAULT_C_STACK_SIZE 1048576
-#endif
-
-/* Do the fixed and optional arguments of a variadic function use a
- * different calling convention?
- * Hardcoded since there's no easy way to determine this from a
- * configure check and currently ARM64 apple is the only platform
- * known to do this. */
-#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
-#define ECL_C_COMPATIBLE_VARIADIC_DISPATCH
-#endif
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            /* ecl/config.h.  Generated from configpre.h by configure.  */
-/* -*- Mode: C; c-basic-offset: 8; indent-tabs-mode: nil -*- */
-/* vim: set filetype=c tabstop=8 shiftwidth=4 expandtab: */
-
-/*
-    config.h.in -- Template configuration file.
-*/
-/*
-    Copyright (c) 1990, Giuseppe Attardi.
-    Copyright (c) 2001, Juan Jose Garcia Ripoll.
-
-    ECoLisp is free software; you can redistribute it and/or
-    modify it under the terms of the GNU Library General Public
-    License as published by the Free Software Foundation; either
-    version 2 of the License, or (at your option) any later version.
-
-    See file '../Copyright' for full details.
-*/
-
-#if defined(_MSC_VER) || defined(__MINGW32__) || __WIN32__ || __WIN64__
-#define ECL_MS_WINDOWS_HOST
-#endif
-
-/*
- * If ECL_API has been predefined, that means we are building the core
- * library and, under windows, we must tell the compiler to export
- * extern functions from the shared library.
- * If ECL_API is not defined, we are simply building an application that
- * uses ECL and, under windows, we must tell the compiler that certain
- * will be imported from a DLL.
- */
-#if defined(ECL_MS_WINDOWS_HOST) || defined(cygwin)
-# define ECL_DLLEXPORT __declspec(dllexport)
-# ifdef ECL_API
-#  undef \
-   ECL_API /* Avoid autoconf removing this */
-#  define ECL_API __declspec(dllexport)
-# else
-#  define ECL_API __declspec(dllimport)
-# endif
-#else
-# define ECL_DLLEXPORT
-# ifdef ECL_API
-#  undef \
-   ECL_API /* Avoid autoconf removing this */
-# endif
-# define ECL_API
-#endif
-
-/* Decimal number made with the formula yymmvv */
-#define ECL_VERSION_NUMBER 210201
-
-/*
- * FEATURES LINKED IN
- */
-
-/* Use GNU Multiple Precision library for bignums                       */
-#ifndef DPP
-#include "gmp.h"
-#endif
-
-/* Userland threads?                                                    */
-/* #undef ECL_THREADS */
-#ifdef ECL_THREADS
-# if defined(ECL_MS_WINDOWS_HOST)
-#  define ECL_WINDOWS_THREADS
-# endif
-/* # udef ECL_SEMAPHORES */
-/* #undef ECL_RWLOCK */
-#endif
-
-/* Use Boehm's garbage collector                                        */
-#define GBC_BOEHM 1
-#ifdef GBC_BOEHM
-# ifdef ECL_THREADS
-#   define GC_THREADS           /* For >= 7.2 */
-# endif
-# define ECL_DYNAMIC_VV
-# include "gc/gc.h"
-/* GC >= 7.2 defines these macros to intercept thread functions, but
- * in doing so it breaks mingw. */
-# if defined(ECL_MS_WINDOWS_HOST) && defined(_beginthreadex)
-/* #  undef _beginthread */
-/* #  undef _endthread */
-/* #  undef _beginthreadex */
-/* #  undef _endthreadex */
-# endif
-#endif
-/* #undef ECL_LIBATOMIC_OPS_H */
-
-/* Network streams                                                      */
-#define ECL_TCP 1
-#if defined(ECL_TCP) && defined(ECL_MS_WINDOWS_HOST)
-# define ECL_WSOCK
-#endif
-
-/* Foreign functions interface                                          */
-/* #undef ECL_FFI */
-
-/* Support for Unicode strings */
-#define ECL_UNICODE 21
-
-/* Allow STREAM operations to work on arbitrary objects                 */
-#define ECL_CLOS_STREAMS 1
-
-/* Stack grows downwards                                                */
-#define ECL_DOWN_STACK 1
-
-/* We have libffi and can use it                                        */
-#define HAVE_LIBFFI /**/
-
-/* Use mprotect for fast interrupt dispatch				*/
-#ifndef NACL
-#define ECL_USE_MPROTECT /**/
-#endif
-#if defined(ECL_MS_WINDOWS_HOST)
-# define ECL_USE_GUARD_PAGE
-#endif
-/* Integer types                                                        */
-#include <stdint.h>
-#define ecl_uint8_t uint8_t
-#define ecl_int8_t int8_t
-#define ecl_uint16_t uint16_t
-#define ecl_int16_t int16_t
-#define ecl_uint32_t uint32_t
-#define ecl_int32_t int32_t
-#define ecl_uint64_t uint64_t
-#define ecl_int64_t int64_t
-#define ecl_long_long_t long long
-#define ecl_ulong_long_t unsigned long long
-
-/*
- * C TYPES AND SYSTEM LIMITS
- */
-/*
- * The integer type
- *
- * cl_fixnum must be an integer type, large enough to hold a pointer.
- * Ideally, according to the ISOC99 standard, we should use intptr_t,
- * but the required headers are not present in all systems. Hence we
- * use autoconf to guess the following values.
- */
-#define ECL_INT_BITS            32
-#define ECL_LONG_BITS           32
-#define ECL_FIXNUM_BITS         32
-#define MOST_POSITIVE_FIXNUM    ((cl_fixnum)536870911)
-#define MOST_NEGATIVE_FIXNUM    ((cl_fixnum)-536870912)
-#define MOST_POSITIVE_FIXNUM_VAL 536870911
-#define MOST_NEGATIVE_FIXNUM_VAL -536870912
-
-typedef int cl_fixnum;
-typedef unsigned int cl_index;
-typedef unsigned int cl_hashkey;
-
-#define ECL_BIGNUM_REGISTER_NUMBER 3
-
-/*
- * The character type
- */
-#define ECL_CHAR_CODE_LIMIT     1114112 /* ASCII or unicode character code limit  */
-typedef int32_t ecl_character;
-typedef unsigned char ecl_base_char;
-
-/*
- * Array limits
- */
-#define ECL_ARRAY_RANK_LIMIT 64 /*  array rank limit            */
-#ifdef GBC_BOEHM
-#define ECL_ARRAY_DIMENSION_LIMIT 536870911
-#define ECL_ARRAY_TOTAL_LIMIT 536870911
-#else
-#define ECL_ARRAY_DIMENSION_LIMIT 16*1024*1024
-#define ECL_ARRAY_TOTAL_LIMIT 16*1024*1024
-#endif
-
-/*
- * Function limits.
- *
- * In general, any of these limits must fit in a "signed int".
- */
-/*      Maximum number of function arguments (arbitrary)                */
-#define ECL_CALL_ARGUMENTS_LIMIT 65536
-
-/*      Maximum number of required arguments                            */
-#define ECL_LAMBDA_PARAMETERS_LIMIT ECL_CALL_ARGUMENTS_LIMIT
-
-/*      Numb. of args. which will be passed using the C stack           */
-/*      See cmplam.lsp if you change this value                         */
-#define ECL_C_ARGUMENTS_LIMIT 63
-
-/*      Maximum number of output arguments (>= ECL_C_ARGUMENTS_LIMIT)   */
-#define ECL_MULTIPLE_VALUES_LIMIT 64
-
-/* A setjmp that does not save signals                                  */
-#define ecl_setjmp      _setjmp
-#define ecl_longjmp     _longjmp
-
-/*
- * Structure/Instance limits. The index to a slot must fit in the
- * "int" type. We also require ECL_SLOTS_LIMIT <= ECL_CALL_ARGUMENTS_LIMIT
- * because constructors typically require as many arguments as slots,
- * or more.
- */
-#define ECL_SLOTS_LIMIT 32768
-
-/* compiler understands long float */
-#define ECL_LONG_FLOAT
-
-/* compiler understands complex                                         */
-#define ECL_COMPLEX_FLOAT /**/
-
-/* do we want NaNs and Infs                                             */
-#define ECL_IEEE_FP /**/
-
-/* We can use small, two-words conses, without type information         */
-#define ECL_SMALL_CONS /**/
-
-/* Do we use C or C++ compiler to compile ecl? */
-/* #undef ECL_CXX_CORE */
-
-/* Use CMU Common-Lisp's FORMAT routine                                 */
-#define ECL_CMU_FORMAT 1
-
-/* Use the serialization framework                                      */
-/* #undef ECL_EXTERNALIZABLE */
-
-/* do we want to deactivate all support for floating point exceptions   */
-/* #undef ECL_AVOID_FPE_H */
-
-/* can manipulate floating point environment				*/
-#define HAVE_FENV_H 1
-
-/* feenableexcept is available */
-#define HAVE_FEENABLEEXCEPT /**/
-
-/*
- * C macros for inlining, denoting probable code paths and other stuff
- * that makes better code. Most of it is GCC specific.
- */
-#if defined(__cplusplus) || \
-    (defined(__GNUC__) &&   \
-    (defined(__GNUC_GNU_INLINE__) || defined(__GNUC_STDC_INLINE__)))
-#define ECL_INLINE inline
-#define ECL_CAN_INLINE 1
-#else
-#define ECL_INLINE
-#define ECL_CAN_INLINE 0
-#endif
-
-#if !defined(__GNUC__)
-# define ecl_likely(form) (form)
-# define ecl_unlikely(form) (form)
-# define ecl_attr_noreturn
-#else
-# if (__GNUC__ < 3)
-#  define ecl_likely(form) (form)
-#  define ecl_unlikely(form) (form)
-# else
-#  define ecl_likely(form) __builtin_expect(form,1)
-#  define ecl_unlikely(form) __builtin_expect(form,0)
-# endif
-# if (__GNUC__ < 4)
-#  define ecl_attr_noreturn
-# else
-#  define ecl_attr_noreturn __attribute__((noreturn))
-# endif
-#endif
-
-#if defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-/* #undef ECL_SSE2 */
-#endif
-                                                                                                                                                                                                                                                                                                                                    /* -*- Mode: C; c-basic-offset: 8; indent-tabs-mode: nil -*- */
-/* vim: set filetype=c tabstop=8 shiftwidth=4 expandtab: */
-
-/*
-    config-internal.h.in -- Template configuration file (not exported options).
-
-    Copyright (c) 1990, Giuseppe Attardi.
-    Copyright (c) 2001, Juan Jose Garcia Ripoll.
-
-    See top-level file 'LICENSE' for license details.
-*/
-
-/* -------------------------------------------------------------------- *
- *      BUILD OPTIONS WHICH NEED NOT BE EXPORTED                        *
- * -------------------------------------------------------------------- */
-
-/*
- * FEATURES LINKED IN:
- */
-
-/* Define this if you want a runtime version only without compiler      */
-#undef RUNTIME
-/* Profile tool                                                         */
-#undef PROFILE
-/* Program Development Environment                                      */
-#undef PDE
-
-/* Allow loading dynamically linked code                                */
-#undef ENABLE_DLOPEN
-
-/* Undefine this if you do not want ECL to check for circular lists     */
-#define ECL_SAFE
-
-/* Activate Boehm-Weiser incremental garbage collector                  */
-#undef GBC_BOEHM_GENGC
-
-/* Activate Boehm-Weiser precise garbage collector                      */
-#undef GBC_BOEHM_PRECISE
-
-/* Weak hash tables need the garbage collector and weak pointers        */
-#ifdef GBC_BOEHM
-#define ECL_WEAK_HASH
-#endif
-
-/*
- * SYSTEM FEATURES:
- */
-
-/* Most significant byte first                                          */
-#undef WORDS_BIGENDIAN
-/* Has <sys/resource.h>                                                 */
-#undef HAVE_SYS_RESOURCE_H
-#undef HAVE_ULIMIT_H
-/* High precision timer                                                 */
-#undef HAVE_NANOSLEEP
-/* Float version if isnan()                                             */
-#undef HAVE_ISNANF
-/* float.h for epsilons, maximum real numbers, etc			*/
-#undef HAVE_FLOAT_H
-/* select()								*/
-#ifndef NACL
-#undef HAVE_SELECT
-#endif
-#undef HAVE_SYS_SELECT_H
-#undef HAVE_SYS_IOCTL_H
-/* putenv() or setenv()							*/
-#undef HAVE_SETENV
-#undef HAVE_PUTENV
-/* times() and sys/times.h						*/
-#ifndef NACL
-#undef HAVE_TIMES
-#endif
-/* gettimeofday() and sys/time.h					*/
-#undef HAVE_GETTIMEOFDAY
-/* getrusage() and sys/resource.h					*/
-#ifndef NACL
-#undef HAVE_GETRUSAGE
-#endif
-/* user home directory, user name, etc...				*/
-#undef HAVE_PW_H
-/* symbolic links and checking their existence				*/
-#ifndef NACL
-#undef HAVE_LSTAT
-#endif
-/* safe creation of temporary files					*/
-#undef HAVE_MKSTEMP
-/* timer for userland threads						*/
-#undef HAVE_ALARM
-/* filesytem                                                            */
-#undef HAVE_DIRENT_H
-/* dynamic linking of libraries                                         */
-#undef HAVE_DLFCN_H
-#undef HAVE_LINK_H
-#undef HAVE_MACH_O_DYLD_H
-/* POSIX signals							*/
-#ifndef NACL
-#undef HAVE_SIGPROCMASK
-#endif
-/* isatty() checks whether a file is connected to a			*/
-#undef HAVE_ISATTY
-/* do we want to have signed zeros                                      */
-#undef ECL_SIGNED_ZERO
-/* has support for large files                                          */
-#undef HAVE_FSEEKO
-/* the tzset() function gets the current time zone                      */
-#undef HAVE_TZSET
-/* several floating point functions (ISO C99)                           */
-#undef HAVE_EXPF
-#undef HAVE_LOGF
-#undef HAVE_SQRTF
-#undef HAVE_COSF
-#undef HAVE_SINF
-#undef HAVE_TANF
-#undef HAVE_SINHF
-#undef HAVE_COSHF
-#undef HAVE_TANHF
-#undef HAVE_FLOORF
-#undef HAVE_CEILF
-#undef HAVE_FABSF
-#undef HAVE_FREXPF
-#undef HAVE_LDEXPF
-#undef HAVE_LOG1P
-#undef HAVE_LOG1PF
-#undef HAVE_LOG1PL
-#undef HAVE_COPYSIGNF
-#undef HAVE_COPYSIGN
-#undef HAVE_COPYSIGNL
-/* whether we have sched_yield() that gives priority to other threads   */
-#undef HAVE_SCHED_YIELD
-/* whether we have a working sem_init()                                 */
-#undef HAVE_SEM_INIT
-/* whether we have read/write locks                                     */
-#undef HAVE_POSIX_RWLOCK
-/* uname() for system identification                                    */
-#undef HAVE_UNAME
-#undef HAVE_UNISTD_H
-#undef HAVE_SYS_WAIT_H
-#undef HAVE_SYS_MMAN_H
-/* size of long long                                                    */
-#undef ECL_LONG_LONG_BITS
-/* existence of char **environ                                          */
-#undef HAVE_ENVIRON
-/* existence of pointer -> function name functions                      */
-#undef HAVE_BACKTRACE
-#undef HAVE_BACKTRACE_SYMBOLS
-#undef HAVE_SCHED_H
-#undef HAVE_SYSTEM
-
-/* what characters are used to mark beginning of new line               */
-#undef ECL_NEWLINE_IS_CRLF
-#undef ECL_NEWLINE_IS_LFCR
-
-/*
- * PARAMETERS:
- */
-
-/*
- * Memory limits for the old garbage collector.
- */
-#define LISP_PAGESIZE   2048    /* Page size in bytes                   */
-#define MAXPAGE 65536           /* Maximum Memory Size                  */
-
-/* We allocate a number of strings in a pool which is used to speed up reading */
-#define ECL_MAX_STRING_POOL_SIZE        10
-#define ECL_BUFFER_STRING_SIZE          4192
-
-/*
- * Macros that depend on these system features.
- */
-#if defined(sparc) || defined(i386) || defined(mips)
-#  define       stack_align(n)  (((n) + 0x7) & ~0x7)
-#else
-#  define       stack_align(n)  (((n) + 03) & ~03)
-#endif
-
-#undef FILE_CNT
-#if 1 == 1
-#  define FILE_CNT(fp)  ((fp)->_IO_read_end - (fp)->_IO_read_ptr)
-#endif
-#if 1 == 2
-#  define FILE_CNT(fp)  ((fp)->_r)
-#endif
-#if 1 == 3
-#  define FILE_CNT(fp)  ((fp)->_cnt)
-#endif
-
-#if defined(cygwin) || defined(ECL_MS_WINDOWS_HOST)
-#  define IS_DIR_SEPARATOR(x) ((x=='/')||(x=='\\'))
-#  define DIR_SEPARATOR         '/'
-#  define PATH_SEPARATOR        ';'
-#else
-#  define IS_DIR_SEPARATOR(x) (x=='/')
-#  define DIR_SEPARATOR '/'
-#  define PATH_SEPARATOR        ':'
-#endif
-
-#define ECL_ARCHITECTURE "X86_64"
-
-#ifdef ECL_AVOID_FPE_H
-# define ecl_detect_fpe()
-#else
-# include "arch/fpe_x86.c"
-#endif
-
-#ifdef ECL_INCLUDE_MATH_H
-# include <math.h>
-# ifdef _MSC_VER
-#  undef complex
-#  define signbit(x) (copysign(1.0,(x)))
-# endif
-# ifndef isfinite
-#  error "Function isfinite() is missing"
-# endif
-# ifndef signbit
-#  ifndef ECL_SIGNED_ZERO
-#   define signbit(x) ((x) < 0)
-#  else
-#   ifdef HAVE_COPYSIGN
-#    define signbit(x) (copysign(1.0,(x)) < 0)
-#   else 
-     /* Fall back to no signed zero */
-#    undef \
-     ECL_SIGNED_ZERO
-#    define signbit(x) ((x) < 0)
-#   endif
-#  endif
-# endif
-/*
- * GCC fails to compile the following code
- * if (f == 0.0) { if (signbit(f)) ... }
- */
-# if defined(__sun__) && defined(__GNUC__)
-#  undef \
-   signbit /* Avoid autoconf removing this */
-#  define signbit(x) (copysign(1.0,(x)) < 0)
-# endif
-#endif
-
-#if defined(HAVE_LIBFFI) && defined(ECL_INCLUDE_FFI_H)
-#include "ffi.h"
-#endif
-
-/* Can we determine and set the stack size at runtime? */
-#undef ECL_CAN_SET_STACK_SIZE
-
-#if defined(ECL_CAN_SET_STACK_SIZE)
-#define ECL_DEFAULT_C_STACK_SIZE 0 /* Use the stack size provided by the OS */
-#else
-#define ECL_DEFAULT_C_STACK_SIZE 1048576
-#endif
-
-/* Do the fixed and optional arguments of a variadic function use a
- * different calling convention?
- * Hardcoded since there's no easy way to determine this from a
- * configure check and currently ARM64 apple is the only platform
- * known to do this. */
-#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
-#define ECL_C_COMPATIBLE_VARIADIC_DISPATCH
-#endif
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                /* -*- Mode: C; c-basic-offset: 8; indent-tabs-mode: nil -*- */
-/* vim: set filetype=c tabstop=8 shiftwidth=4 expandtab: */
-
-/*
-    config.h.in -- Template configuration file.
-*/
-/*
-    Copyright (c) 1990, Giuseppe Attardi.
-    Copyright (c) 2001, Juan Jose Garcia Ripoll.
-
-    ECoLisp is free software; you can redistribute it and/or
-    modify it under the terms of the GNU Library General Public
-    License as published by the Free Software Foundation; either
-    version 2 of the License, or (at your option) any later version.
-
-    See file '../Copyright' for full details.
-*/
-
-#if defined(_MSC_VER) || defined(__MINGW32__) || __WIN32__ || __WIN64__
-#define ECL_MS_WINDOWS_HOST
-#endif
-
-/*
- * If ECL_API has been predefined, that means we are building the core
- * library and, under windows, we must tell the compiler to export
- * extern functions from the shared library.
- * If ECL_API is not defined, we are simply building an application that
- * uses ECL and, under windows, we must tell the compiler that certain
- * will be imported from a DLL.
- */
-#if defined(ECL_MS_WINDOWS_HOST) || defined(cygwin)
-# define ECL_DLLEXPORT __declspec(dllexport)
-# ifdef ECL_API
-#  undef \
-   ECL_API /* Avoid autoconf removing this */
-#  define ECL_API __declspec(dllexport)
-# else
-#  define ECL_API __declspec(dllimport)
-# endif
-#else
-# define ECL_DLLEXPORT
-# ifdef ECL_API
-#  undef \
-   ECL_API /* Avoid autoconf removing this */
-# endif
-# define ECL_API
-#endif
-
-/* Decimal number made with the formula yymmvv */
-#define ECL_VERSION_NUMBER 210201
-
-/*
- * FEATURES LINKED IN
- */
-
-/* Use GNU Multiple Precision library for bignums                       */
-#ifndef DPP
-#include "gmp.h"
-#endif
-
-/* Userland threads?                                                    */
-#undef ECL_THREADS
-#ifdef ECL_THREADS
-# if defined(ECL_MS_WINDOWS_HOST)
-#  define ECL_WINDOWS_THREADS
-# endif
-/* # udef ECL_SEMAPHORES */
-#undef ECL_RWLOCK
-#endif
-
-/* Use Boehm's garbage collector                                        */
-#undef GBC_BOEHM
-#ifdef GBC_BOEHM
-# ifdef ECL_THREADS
-#   define GC_THREADS           /* For >= 7.2 */
-# endif
-# define ECL_DYNAMIC_VV
-# include "gc/gc.h"
-/* GC >= 7.2 defines these macros to intercept thread functions, but
- * in doing so it breaks mingw. */
-# if defined(ECL_MS_WINDOWS_HOST) && defined(_beginthreadex)
-#  undef _beginthread
-#  undef _endthread
-#  undef _beginthreadex
-#  undef _endthreadex
-# endif
-#endif
-#undef ECL_LIBATOMIC_OPS_H
-
-/* Network streams                                                      */
-#undef ECL_TCP
-#if defined(ECL_TCP) && defined(ECL_MS_WINDOWS_HOST)
-# define ECL_WSOCK
-#endif
-
-/* Foreign functions interface                                          */
-#undef ECL_FFI
-
-/* Support for Unicode strings */
-#undef ECL_UNICODE
-
-/* Allow STREAM operations to work on arbitrary objects                 */
-#undef ECL_CLOS_STREAMS
-
-/* Stack grows downwards                                                */
-#undef ECL_DOWN_STACK
-
-/* We have libffi and can use it                                        */
-#undef HAVE_LIBFFI
-
-/* Use mprotect for fast interrupt dispatch				*/
-#ifndef NACL
-#undef ECL_USE_MPROTECT
-#endif
-#if defined(ECL_MS_WINDOWS_HOST)
-# define ECL_USE_GUARD_PAGE
-#endif
-/* Integer types                                                        */
-#include <stdint.h>
-#undef ecl_uint8_t
-#undef ecl_int8_t
-#undef ecl_uint16_t
-#undef ecl_int16_t
-#undef ecl_uint32_t
-#undef ecl_int32_t
-#undef ecl_uint64_t
-#undef ecl_int64_t
-#undef ecl_long_long_t
-#undef ecl_ulong_long_t
-
-/*
- * C TYPES AND SYSTEM LIMITS
- */
-/*
- * The integer type
- *
- * cl_fixnum must be an integer type, large enough to hold a pointer.
- * Ideally, according to the ISOC99 standard, we should use intptr_t,
- * but the required headers are not present in all systems. Hence we
- * use autoconf to guess the following values.
- */
-#define ECL_INT_BITS            32
-#define ECL_LONG_BITS           32
-#define ECL_FIXNUM_BITS         32
-#define MOST_POSITIVE_FIXNUM    ((cl_fixnum)536870911)
-#define MOST_NEGATIVE_FIXNUM    ((cl_fixnum)-536870912)
-#define MOST_POSITIVE_FIXNUM_VAL 536870911
-#define MOST_NEGATIVE_FIXNUM_VAL -536870912
-
-typedef int cl_fixnum;
-typedef unsigned int cl_index;
-typedef unsigned int cl_hashkey;
-
-#define ECL_BIGNUM_REGISTER_NUMBER 3
-
-/*
- * The character type
- */
-#define ECL_CHAR_CODE_LIMIT     1114112 /* ASCII or unicode character code limit  */
-typedef int32_t ecl_character;
-typedef unsigned char ecl_base_char;
-
-/*
- * Array limits
- */
-#define ECL_ARRAY_RANK_LIMIT 64 /*  array rank limit            */
-#ifdef GBC_BOEHM
-#define ECL_ARRAY_DIMENSION_LIMIT 536870911
-#define ECL_ARRAY_TOTAL_LIMIT 536870911
-#else
-#define ECL_ARRAY_DIMENSION_LIMIT 16*1024*1024
-#define ECL_ARRAY_TOTAL_LIMIT 16*1024*1024
-#endif
-
-/*
- * Function limits.
- *
- * In general, any of these limits must fit in a "signed int".
- */
-/*      Maximum number of function arguments (arbitrary)                */
-#define ECL_CALL_ARGUMENTS_LIMIT 65536
-
-/*      Maximum number of required arguments                            */
-#define ECL_LAMBDA_PARAMETERS_LIMIT ECL_CALL_ARGUMENTS_LIMIT
-
-/*      Numb. of args. which will be passed using the C stack           */
-/*      See cmplam.lsp if you change this value                         */
-#define ECL_C_ARGUMENTS_LIMIT 63
-
-/*      Maximum number of output arguments (>= ECL_C_ARGUMENTS_LIMIT)   */
-#define ECL_MULTIPLE_VALUES_LIMIT 64
-
-/* A setjmp that does not save signals                                  */
-#define ecl_setjmp      _setjmp
-#define ecl_longjmp     _longjmp
-
-/*
- * Structure/Instance limits. The index to a slot must fit in the
- * "int" type. We also require ECL_SLOTS_LIMIT <= ECL_CALL_ARGUMENTS_LIMIT
- * because constructors typically require as many arguments as slots,
- * or more.
- */
-#define ECL_SLOTS_LIMIT 32768
-
-/* compiler understands long float */
-#define ECL_LONG_FLOAT
-
-/* compiler understands complex                                         */
-#undef ECL_COMPLEX_FLOAT
-
-/* do we want NaNs and Infs                                             */
-#undef ECL_IEEE_FP
-
-/* We can use small, two-words conses, without type information         */
-#undef ECL_SMALL_CONS
-
-/* Do we use C or C++ compiler to compile ecl? */
-#undef ECL_CXX_CORE
-
-/* Use CMU Common-Lisp's FORMAT routine                                 */
-#undef ECL_CMU_FORMAT
-
-/* Use the serialization framework                                      */
-#undef ECL_EXTERNALIZABLE
-
-/* do we want to deactivate all support for floating point exceptions   */
-#undef ECL_AVOID_FPE_H
-
-/* can manipulate floating point environment				*/
-#undef HAVE_FENV_H
-
-/* feenableexcept is available */
-#undef HAVE_FEENABLEEXCEPT
-
-/*
- * C macros for inlining, denoting probable code paths and other stuff
- * that makes better code. Most of it is GCC specific.
- */
-#if defined(__cplusplus) || \
-    (defined(__GNUC__) &&   \
-    (defined(__GNUC_GNU_INLINE__) || defined(__GNUC_STDC_INLINE__)))
-#define ECL_INLINE inline
-#define ECL_CAN_INLINE 1
-#else
-#define ECL_INLINE
-#define ECL_CAN_INLINE 0
-#endif
-
-#if !defined(__GNUC__)
-# define ecl_likely(form) (form)
-# define ecl_unlikely(form) (form)
-# define ecl_attr_noreturn
-#else
-# if (__GNUC__ < 3)
-#  define ecl_likely(form) (form)
-#  define ecl_unlikely(form) (form)
-# else
-#  define ecl_likely(form) __builtin_expect(form,1)
-#  define ecl_unlikely(form) __builtin_expect(form,0)
-# endif
-# if (__GNUC__ < 4)
-#  define ecl_attr_noreturn
-# else
-#  define ecl_attr_noreturn __attribute__((noreturn))
-# endif
-#endif
-
-#if defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#undef ECL_SSE2
-#endif
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              /* -*- Mode: C; c-basic-offset: 8; indent-tabs-mode: nil -*- */
-/* vim: set filetype=c tabstop=8 shiftwidth=4 expandtab: */
-
-/*
-    cons.h -- list manipulation macros & functions
-*/
-/*
-    Copyright (c) 2011, Juan Jose Garcia-Ripoll
-
-    ECL is free software; you can redistribute it and/or
-    modify it under the terms of the GNU Library General Public
-    License as published by the Free Software Foundation; either
-    version 2 of the License, or (at your option) any later version.
-
-    See file '../Copyright' for full details.
-*/
-
-#ifndef ECL_CONS_H
-#define ECL_CONS_H
-
-#include <ecl/ecl.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-#define Null(x)         ((x)==ECL_NIL)
-#define CONS(a,d)       ecl_cons((a),(d))
-#define ACONS(a,b,c)    ecl_cons(ecl_cons((a),(b)),(c))
-
-/* BEGIN-GENERATED (gen-cons-h) */
-
-#if ECL_CAN_INLINE
-static ECL_INLINE cl_object _ecl_car(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  return x;
-}
-
-static ECL_INLINE cl_object _ecl_cdr(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  return x;
-}
-
-static ECL_INLINE cl_object _ecl_caar(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  return x;
-}
-
-static ECL_INLINE cl_object _ecl_cdar(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  return x;
-}
-
-static ECL_INLINE cl_object _ecl_cadr(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  return x;
-}
-
-static ECL_INLINE cl_object _ecl_cddr(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  return x;
-}
-
-static ECL_INLINE cl_object _ecl_caaar(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  return x;
-}
-
-static ECL_INLINE cl_object _ecl_cdaar(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  return x;
-}
-
-static ECL_INLINE cl_object _ecl_cadar(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  return x;
-}
-
-static ECL_INLINE cl_object _ecl_cddar(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  return x;
-}
-
-static ECL_INLINE cl_object _ecl_caadr(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  return x;
-}
-
-static ECL_INLINE cl_object _ecl_cdadr(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  return x;
-}
-
-static ECL_INLINE cl_object _ecl_caddr(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  return x;
-}
-
-static ECL_INLINE cl_object _ecl_cdddr(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  return x;
-}
-
-static ECL_INLINE cl_object _ecl_caaaar(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  return x;
-}
-
-static ECL_INLINE cl_object _ecl_cdaaar(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CDR(x);
-  return x;
-}
-
-static ECL_INLINE cl_object _ecl_cadaar(cl_object x)
-{
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x);
-  if (Null(x)) return x;
-  x = ECL_CONS_CAR(x

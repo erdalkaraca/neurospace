@@ -1,2101 +1,0 @@
-dress.
-    # This is needed to unpack ppc64 function descriptors.
-    f = f.dereference().address
-
-    if sys.version_info[0] == 2:
-        # Older versions of GDB need to use long for Python 2,
-        # because int(f) on 64-bit big-endian values raises a
-        # gdb.error saying "Cannot convert value to int."
-        f = long(f)
-    else:
-        f = int(f)
-
-    try:
-        # If the function can't be found older versions of GDB raise a
-        # RuntimeError saying "Cannot locate object file for block."
-        return gdb.block_for_pc(f).function.name
-    except:
-        return None
-
-class StdExpAnyPrinter(SingleObjContainerPrinter):
-    "Print a std::any or std::experimental::any"
-
-    def __init__ (self, typename, val):
-        self.typename = strip_versioned_namespace(typename)
-        self.typename = re.sub('^std::experimental::fundamentals_v\d::', 'std::experimental::', self.typename, 1)
-        self.val = val
-        self.contained_type = None
-        contained_value = None
-        visualizer = None
-        mgr = self.val['_M_manager']
-        if mgr != 0:
-            func = function_pointer_to_name(mgr)
-            if not func:
-                raise ValueError("Invalid function pointer in %s" % (self.typename))
-            rx = r"""({0}::_Manager_\w+<.*>)::_S_manage\((enum )?{0}::_Op, (const {0}|{0} const) ?\*, (union )?{0}::_Arg ?\*\)""".format(typename)
-            m = re.match(rx, func)
-            if not m:
-                raise ValueError("Unknown manager function in %s" % self.typename)
-
-            mgrname = m.group(1)
-            # FIXME need to expand 'std::string' so that gdb.lookup_type works
-            if 'std::string' in mgrname:
-                mgrname = re.sub("std::string(?!\w)", str(gdb.lookup_type('std::string').strip_typedefs()), m.group(1))
-
-            mgrtype = gdb.lookup_type(mgrname)
-            self.contained_type = mgrtype.template_argument(0)
-            valptr = None
-            if '::_Manager_internal' in mgrname:
-                valptr = self.val['_M_storage']['_M_buffer'].address
-            elif '::_Manager_external' in mgrname:
-                valptr = self.val['_M_storage']['_M_ptr']
-            else:
-                raise ValueError("Unknown manager function in %s" % self.typename)
-            contained_value = valptr.cast(self.contained_type.pointer()).dereference()
-            visualizer = gdb.default_visualizer(contained_value)
-        super(StdExpAnyPrinter, self).__init__ (contained_value, visualizer)
-
-    def to_string (self):
-        if self.contained_type is None:
-            return '%s [no contained value]' % self.typename
-        desc = "%s containing " % self.typename
-        if hasattr (self.visualizer, 'children'):
-            return desc + self.visualizer.to_string ()
-        valtype = self._recognize (self.contained_type)
-        return desc + strip_versioned_namespace(str(valtype))
-
-class StdExpOptionalPrinter(SingleObjContainerPrinter):
-    "Print a std::optional or std::experimental::optional"
-
-    def __init__ (self, typename, val):
-        valtype = self._recognize (val.type.template_argument(0))
-        typename = strip_versioned_namespace(typename)
-        self.typename = re.sub('^std::(experimental::|)(fundamentals_v\d::|)(.*)', r'std::\1\3<%s>' % valtype, typename, 1)
-        payload = val['_M_payload']
-        if self.typename.startswith('std::experimental'):
-            engaged = val['_M_engaged']
-            contained_value = payload
-        else:
-            engaged = payload['_M_engaged']
-            contained_value = payload['_M_payload']
-            try:
-                # Since GCC 9
-                contained_value = contained_value['_M_value']
-            except:
-                pass
-        visualizer = gdb.default_visualizer (contained_value)
-        if not engaged:
-            contained_value = None
-        super (StdExpOptionalPrinter, self).__init__ (contained_value, visualizer)
-
-    def to_string (self):
-        if self.contained_value is None:
-            return "%s [no contained value]" % self.typename
-        if hasattr (self.visualizer, 'children'):
-            return "%s containing %s" % (self.typename,
-                                         self.visualizer.to_string())
-        return self.typename
-
-class StdVariantPrinter(SingleObjContainerPrinter):
-    "Print a std::variant"
-
-    def __init__(self, typename, val):
-        alternatives = get_template_arg_list(val.type)
-        self.typename = strip_versioned_namespace(typename)
-        self.typename = "%s<%s>" % (self.typename, ', '.join([self._recognize(alt) for alt in alternatives]))
-        self.index = val['_M_index']
-        if self.index >= len(alternatives):
-            self.contained_type = None
-            contained_value = None
-            visualizer = None
-        else:
-            self.contained_type = alternatives[int(self.index)]
-            addr = val['_M_u']['_M_first']['_M_storage'].address
-            contained_value = addr.cast(self.contained_type.pointer()).dereference()
-            visualizer = gdb.default_visualizer(contained_value)
-        super (StdVariantPrinter, self).__init__(contained_value, visualizer, 'array')
-
-    def to_string(self):
-        if self.contained_value is None:
-            return "%s [no contained value]" % self.typename
-        if hasattr(self.visualizer, 'children'):
-            return "%s [index %d] containing %s" % (self.typename, self.index,
-                                                    self.visualizer.to_string())
-        return "%s [index %d]" % (self.typename, self.index)
-
-class StdNodeHandlePrinter(SingleObjContainerPrinter):
-    "Print a container node handle"
-
-    def __init__(self, typename, val):
-        self.value_type = val.type.template_argument(1)
-        nodetype = val.type.template_argument(2).template_argument(0)
-        self.is_rb_tree_node = is_specialization_of(nodetype.name, '_Rb_tree_node')
-        self.is_map_node = val.type.template_argument(0) != self.value_type
-        nodeptr = val['_M_ptr']
-        if nodeptr:
-            if self.is_rb_tree_node:
-                contained_value = get_value_from_Rb_tree_node(nodeptr.dereference())
-            else:
-                contained_value = get_value_from_aligned_membuf(nodeptr['_M_storage'],
-                                                                self.value_type)
-            visualizer = gdb.default_visualizer(contained_value)
-        else:
-            contained_value = None
-            visualizer = None
-        optalloc = val['_M_alloc']
-        self.alloc = optalloc['_M_payload'] if optalloc['_M_engaged'] else None
-        super(StdNodeHandlePrinter, self).__init__(contained_value, visualizer,
-                                                   'array')
-
-    def to_string(self):
-        desc = 'node handle for '
-        if not self.is_rb_tree_node:
-            desc += 'unordered '
-        if self.is_map_node:
-            desc += 'map';
-        else:
-            desc += 'set';
-
-        if self.contained_value:
-            desc += ' with element'
-            if hasattr(self.visualizer, 'children'):
-                return "%s = %s" % (desc, self.visualizer.to_string())
-            return desc
-        else:
-            return 'empty %s' % desc
-
-class StdExpStringViewPrinter:
-    "Print a std::basic_string_view or std::experimental::basic_string_view"
-
-    def __init__ (self, typename, val):
-        self.val = val
-
-    def to_string (self):
-        ptr = self.val['_M_str']
-        len = self.val['_M_len']
-        if hasattr (ptr, "lazy_string"):
-            return ptr.lazy_string (length = len)
-        return ptr.string (length = len)
-
-    def display_hint (self):
-        return 'string'
-
-class StdExpPathPrinter:
-    "Print a std::experimental::filesystem::path"
-
-    def __init__ (self, typename, val):
-        self.val = val
-        self.typename = typename
-        start = self.val['_M_cmpts']['_M_impl']['_M_start']
-        finish = self.val['_M_cmpts']['_M_impl']['_M_finish']
-        self.num_cmpts = int (finish - start)
-
-    def _path_type(self):
-        t = str(self.val['_M_type'])
-        if t[-9:] == '_Root_dir':
-            return "root-directory"
-        if t[-1É{  Ñ{  Ö{  Ü{  á{  à{  â{  ä{  ã{  å{                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          0:] == '_Root_name':
-            return "root-name"
-        return None
-
-    def to_string (self):
-        path = "%s" % self.val ['_M_pathname']
-        if self.num_cmpts == 0:
-            t = self._path_type()
-            if t:
-                path = '%s [%s]' % (path, t)
-        return "experimental::filesystem::path %s" % path
-
-    class _iterator(Iterator):
-        def __init__(self, cmpts, pathtype):
-            self.pathtype = pathtype
-            self.item = cmpts['_M_impl']['_M_start']
-            self.finish = cmpts['_M_impl']['_M_finish']
-            self.count = 0
-
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            if self.item == self.finish:
-                raise StopIteration
-            item = self.item.dereference()
-            count = self.count
-            self.count = self.count + 1
-            self.item = self.item + 1
-            path = item['_M_pathname']
-            t = StdExpPathPrinter(self.pathtype, item)._path_type()
-            if not t:
-                t = count
-            return ('[%s]' % t, path)
-
-    def children(self):
-        return self._iterator(self.val['_M_cmpts'], self.typename)
-
-class StdPathPrinter:
-    "Print a std::filesystem::path"
-
-    def __init__ (self, typename, val):
-        self.val = val
-        self.typename = typename
-        impl = unique_ptr_get(self.val['_M_cmpts']['_M_impl'])
-        self.type = impl.cast(gdb.lookup_type('uintptr_t')) & 3
-        if self.type == 0:
-            self.impl = impl
-        else:
-            self.impl = None
-
-    def _path_type(self):
-        t = str(self.type.cast(gdb.lookup_type(self.typename + '::_Type')))
-        if t[-9:] == '_Root_dir':
-            return "root-directory"
-        if t[-10:] == '_Root_name':
-            return "root-name"
-        return None
-
-    def to_string (self):
-        path = "%s" % self.val ['_M_pathname']
-        if self.type != 0:
-            t = self._path_type()
-            if t:
-                path = '%s [%s]' % (path, t)
-        return "filesystem::path %s" % path
-
-    class _iterator(Iterator):
-        def __init__(self, impl, pathtype):
-            self.pathtype = pathtype
-            if impl:
-                # We can't access _Impl::_M_size because _Impl is incomplete
-                # so cast to int* to access the _M_size member at offset zero,
-                int_type = gdb.lookup_type('int')
-                cmpt_type = gdb.lookup_type(pathtype+'::_Cmpt')
-                char_type = gdb.lookup_type('char')
-                impl = impl.cast(int_type.pointer())
-                size = impl.dereference()
-                #self.capacity = (impl + 1).dereference()
-                if hasattr(gdb.Type, 'alignof'):
-                    sizeof_Impl = max(2 * int_type.sizeof, cmpt_type.alignof)
-                else:
-                    sizeof_Impl = 2 * int_type.sizeof
-                begin = impl.cast(char_type.pointer()) + sizeof_Impl
-                self.item = begin.cast(cmpt_type.pointer())
-                self.finish = self.item + size
-                self.count = 0
-            else:
-                self.item = None
-                self.finish = None
-
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            if self.item == self.finish:
-                raise StopIteration
-            item = self.item.dereference()
-            count = self.count
-            self.count = self.count + 1
-            self.item = self.item + 1
-            path = item['_M_pathname']
-            t = StdPathPrinter(self.pathtype, item)._path_type()
-            if not t:
-                t = count
-            return ('[%s]' % t, path)
-
-    def children(self):
-        return self._iterator(self.impl, self.typename)
-
-
-class StdPairPrinter:
-    "Print a std::pair object, with 'first' and 'second' as children"
-
-    def __init__(self, typename, val):
-        self.val = val
-
-    class _iter(Iterator):
-        "An iterator for std::pair types. Returns 'first' then 'second'."
-
-        def __init__(self, val):
-            self.val = val
-            self.which = 'first'
-
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            if self.which is None:
-                raise StopIteration
-            which = self.which
-            if which == 'first':
-                self.which = 'second'
-            else:
-                self.which = None
-            return (which, self.val[which])
-
-    def children(self):
-        return self._iter(self.val)
-
-    def to_string(self):
-        return None
-
-class StdCmpCatPrinter:
-    "Print a comparison category object"
-
-    def __init__ (self, typename, val):
-        self.typename = typename[typename.rfind(':')+1:]
-        self.val = val['_M_value']
-
-    def to_string (self):
-        if self.typename == 'strong_ordering' and self.val == 0:
-            name = 'equal'
-        else:
-            names = {2:'unordered', -1:'less', 0:'equivalent', 1:'greater'}
-            name = names[int(self.val)]
-        return 'std::{}::{}'.format(self.typename, name)
-
-class StdErrorCodePrinter:
-    "Print a std::error_code or std::error_condition"
-
-    _system_is_posix = None  # Whether std::system_category() use errno values.
-
-    def __init__ (self, typename, val):
-        self.val = val
-        self.typename = strip_versioned_namespace(typename)
-        # Do this only once ...
-        if StdErrorCodePrinter._system_is_posix is None:
-            try:
-                import posix
-                StdErrorCodePrinter._system_is_posix = True
-            except ImportError:
-                StdErrorCodePrinter._system_is_posix = False
-
-    @staticmethod
-    def _find_errc_enum(name):
-        typ = gdb.lookup_type(name)
-        if typ is not None and typ.code == gdb.TYPE_CODE_ENUM:
-            return typ
-        return None
-
-    @classmethod
-    def _find_standard_errc_enum(cls, name):
-        for ns in ['', _versioned_namespace]:
-            try:
-                qname = 'std::{}{}'.format(ns, name)
-                return cls._find_errc_enum(qname)
-            except RuntimeError:
-                pass
-
-    @classmethod
-    def _match_net_ts_category(cls, cat):
-        net_cats = ['stream', 'socket', 'ip::resolver']
-        for c in net_cats:
-            func = c + '_category()'
-            for ns in ['', _versioned_namespace]:
-                ns = 'std::{}experimental::net::v1'.format(ns)
-                sym = gdb.lookup_symbol('{}::{}::__c'.format(ns, func))[0]
-                if sym is not None:
-                    if cat == sym.value().address:
-                        name = 'net::' + func
-                        enum = cls._find_errc_enum('{}::{}_errc'.format(ns, c))
-                        return (name, enum)
-        return (None, None)
-
-    @classmethod
-    def _category_info(cls, cat):
-        "Return details of a std::error_category"
-
-        name = None
-        enum = None
-        is_errno = False
-
-        # Try these first, or we get "warning: RTTI symbol not found" when
-        # using cat.dynamic_type on the local class types for Net TS categories.
-        func, enum = cls._match_net_ts_category(cat)
-        if func is not None:
-            return (None, func, enum, is_errno)
-
-        # This might give a warning for a program-defined category defined as
-        # a local class, but there doesn't seem to be any way to avoid that.
-        typ = cat.dynamic_type.target()
-        # Shortcuts for the known categories defined by libstdc++.
-        if typ.tag.endswith('::generic_error_category'):
-            name = 'generic'
-            is_errno = True
-        if typ.tag.endswith('::system_error_category'):
-            name = 'system'
-            is_errno = cls._system_is_posix
-        if typ.tag.endswith('::future_error_category'):
-            name = 'future'
-            enum = cls._find_standard_errc_enum('future_errc')
-        if typ.tag.endswith('::io_error_category'):
-            name = 'io'
-            enum = cls._find_standard_errc_enum('io_errc')
-
-        if name is None:
-            try:
-                # Want to call std::error_category::name() override, but it's
-                # unsafe: https://sourceware.org/bugzilla/show_bug.cgi?id=28856
-                # gdb.set_convenience_variable('__cat', cat)
-                # return '"%s"' % gdb.parse_and_eval('$__cat->name()').string()
-                pass
-            except:
-                pass
-        return (name, typ.tag, enum, is_errno)
-
-    @staticmethod
-    def _unqualified_name(name):
-        "Strip any nested-name-specifier from NAME to give an unqualified name"
-        return name.split('::')[-1]
-
-    def to_string (self):
-        value = self.val['_M_value']
-        cat = self.val['_M_cat']
-        name, alt_name, enum, is_errno = self._category_info(cat)
-        if value == 0:
-            default_cats = { 'error_code' : 'system',
-                             'error_condition' : 'generic' }
-            if name == default_cats[self._unqualified_name(self.typename)]:
-                return self.typename + ' = { }' # default-constructed value
-
-        strval = str(value)
-        if is_errno and value != 0:
-            try:
-                strval = errno.errorcode[int(value)]
-            except:
-                pass
-        elif enum is not None:
-            strval = self._unqualified_name(str(value.cast(enum)))
-
-        if name is not None:
-            name = '"%s"' % name
-        else:
-            name = alt_name
-        return '%s = {%s: %s}' % (self.typename, name, strval)
-
-
-class StdRegexStatePrinter:
-    "Print a state node in the NFA for a std::regex"
-
-    def __init__ (self, typename, val):
-        self.val = val
-        self.typename = typename
-
-    def to_string (self):
-        opcode = str(self.val['_M_opcode'])
-        if opcode:
-            opcode = opcode[25:]
-        next_id = self.val['_M_next']
-
-        variants = {'repeat':'alt', 'alternative':'alt',
-                    'subexpr_begin':'subexpr', 'subexpr_end':'subexpr',
-                    'line_begin_assertion':None, 'line_end_assertion':None,
-                    'word_boundary':'neg', 'subexpr_lookahead':'neg',
-                    'backref':'backref_index',
-                    'match':None, 'accept':None,
-                    'dummy':None, 'unknown':None
-                   }
-        v = variants[opcode]
-
-        s = "opcode={}, next={}".format(opcode, next_id)
-        if v is not None and self.val['_M_' + v] is not None:
-            s = "{}, {}={}".format(s, v, self.val['_M_' + v])
-        return "{%s}" % (s)
-
-class StdSpanPrinter:
-    "Print a std::span"
-
-    class iterator(Iterator):
-        def __init__(self, begin, size):
-            self.count = 0
-            self.begin = begin
-            self.size = size
-
-        def __iter__ (self):
-            return self
-
-        def __next__ (self):
-            if self.count == self.size:
-                raise StopIteration
-
-            count = self.count
-            self.count = self.count + 1
-            return '[%d]' % count, (self.begin + count).dereference()
-
-    def __init__(self, typename, val):
-        self.typename = strip_versioned_namespace(typename)
-        self.val = val
-        if val.type.template_argument(1) == gdb.parse_and_eval('static_cast<std::size_t>(-1)'):
-            self.size = val['_M_extent']['_M_extent_value']
-        else:
-            self.size = val.type.template_argument(1)
-
-    def to_string(self):
-        return '%s of length %d' % (self.typename, self.size)
-
-    def children(self):
-        return self.iterator(self.val['_M_ptr'], self.size)
-
-    def display_hint(self):
-        return 'array'
-
-class StdInitializerListPrinter:
-    "Print a std::initializer_list"
-
-    def __init__(self, typename, val):
-        self.typename = typename
-        self.val = val
-        self.size = val['_M_len']
-
-    def to_string(self):
-        return '%s of length %d' % (self.typename, self.size)
-
-    def children(self):
-        return StdSpanPrinter.iterator(self.val['_M_array'], self.size)
-
-    def display_hint(self):
-        return 'array'
-
-class StdAtomicPrinter:
-    "Print a std:atomic"
-
-    def __init__(self, typename, val):
-        self.typename = strip_versioned_namespace(typename)
-        self.val = val
-        self.shptr_printer = None
-        self.value_type = self.val.type.template_argument(0)
-        if self.value_type.tag is not None:
-            typ = strip_versioned_namespace(self.value_type.tag)
-            if typ.startswith('std::shared_ptr<') or typ.startswith('std::weak_ptr<'):
-                impl = val['_M_impl']
-                self.shptr_printer = SharedPointerPrinter(typename, impl)
-                self.children = self._shptr_children
-
-    def _shptr_children(self):
-        return SmartPtrIterator(self.shptr_printer.pointer)
-
-    def to_string(self):
-        if self.shptr_printer is not None:
-            return self.shptr_printer.to_string()
-
-        if self.value_type.code == gdb.TYPE_CODE_INT:
-            val = self.val['_M_i']
-        elif self.value_type.code == gdb.TYPE_CODE_FLT:
-            val = self.val['_M_fp']
-        elif self.value_type.code == gdb.TYPE_CODE_PTR:
-            val = self.val['_M_b']['_M_p']
-        elif self.value_type.code == gdb.TYPE_CODE_BOOL:
-            val = self.val['_M_base']['_M_i']
-        else:
-            val = self.val['_M_i']
-        return '%s<%s> = { %s }' % (self.typename, str(self.value_type), val)
-
-# A "regular expression" printer which conforms to the
-# "SubPrettyPrinter" protocol from gdb.printing.
-class RxPrinter(object):
-    def __init__(self, name, function):
-        super(RxPrinter, self).__init__()
-        self.name = name
-        self.function = function
-        self.enabled = True
-
-    def invoke(self, value):
-        if not self.enabled:
-            return None
-
-        if value.type.code == gdb.TYPE_CODE_REF:
-            if hasattr(gdb.Value,"referenced_value"):
-                value = value.referenced_value()
-
-        return self.function(self.name, value)
-
-# A pretty-printer that conforms to the "PrettyPrinter" protocol from
-# gdb.printing.  It can also be used directly as an old-style printer.
-class Printer(object):
-    def __init__(self, name):
-        super(Printer, self).__init__()
-        self.name = name
-        self.subprinters = []
-        self.lookup = {}
-        self.enabled = True
-        self.compiled_rx = re.compile('^([a-zA-Z0-9_:]+)(<.*>)?$')
-
-    def add(self, name, function):
-        # A small sanity check.
-        # FIXME
-        if not self.compiled_rx.match(name):
-            raise ValueError('libstdc++ programming error: "%s" does not match' % name)
-        printer = RxPrinter(name, function)
-        self.subprinters.append(printer)
-        self.lookup[name] = printer
-
-    # Add a name using _GLIBCXX_BEGIN_NAMESPACE_VERSION.
-    def add_version(self, base, name, function):
-        self.add(base + name, function)
-        if _versioned_namespace:
-            vbase = re.sub('^(std|__gnu_cxx)::', r'\g<0>%s' % _versioned_namespace, base)
-            self.add(vbase + name, function)
-
-    # Add a name using _GLIBCXX_BEGIN_NAMESPACE_CONTAINER.
-    def add_container(self, base, name, function):
-        self.add_version(base, name, function)
-        self.add_version(base + '__cxx1998::', name, function)
-
-    @staticmethod
-    def get_basic_type(type):
-        # If it points to a reference, get the reference.
-        if type.code == gdb.TYPE_CODE_REF:
-            type = type.target ()
-
-        # Get the unqualified type, stripped of typedefs.
-        type = type.unqualified ().strip_typedefs ()
-
-        return type.tag
-
-    def __call__(self, val):
-        typename = self.get_basic_type(val.type)
-        if not typename:
-            return None
-
-        # All the types we match are template types, so we can use a
-        # dictionary.
-        match = self.compiled_rx.match(typename)
-        if not match:
-            return None
-
-        basename = match.group(1)
-
-        if val.type.code == gdb.TYPE_CODE_REF:
-            if hasattr(gdb.Value,"referenced_value"):
-                val = val.referenced_value()
-
-        if basename in self.lookup:
-            return self.lookup[basename].invoke(val)
-
-        # Cannot find a pretty printer.  Return None.
-        return None
-
-libstdcxx_printer = None
-
-class TemplateTypePrinter(object):
-    r"""
-    A type printer for class templates with default template arguments.
-
-    Recognizes specializations of class templates and prints them without
-    any template arguments that use a default template argument.
-    Type printers are recursively applied to the template arguments.
-
-    e.g. replace "std::vector<T, std::allocator<T> >" with "std::vector<T>".
-    """
-
-    def __init__(self, name, defargs):
-        self.name = name
-        self.defargs = defargs
-        self.enabled = True
-
-    class _recognizer(object):
-        "The recognizer class for TemplateTypePrinter."
-
-        def __init__(self, name, defargs):
-            self.name = name
-            self.defargs = defargs
-            # self.type_obj = None
-
-        def recognize(self, type_obj):
-            """
-            If type_obj is a specialization of self.name that uses all the
-            default template arguments for the class template, then return
-            a string representation of the type without default arguments.
-            Otherwise, return None.
-            """
-
-            if type_obj.tag is None:
-                return None
-
-            if not type_obj.tag.startswith(self.name):
-                return None
-
-            template_args = get_template_arg_list(type_obj)
-            displayed_args = []
-            require_defaulted = False
-            for n in range(len(template_args)):
-                # The actual template argument in the type:
-                targ = template_args[n]
-                # The default template argument for the class template:
-                defarg = self.defargs.get(n)
-                if defarg is not None:
-                    # Substitute other template arguments into the default:
-                    defarg = defarg.format(*template_args)
-                    # Fail to recognize the type (by returning None)
-                    # unless the actual argument is the same as the default.
-                    try:
-                        if targ != gdb.lookup_type(defarg):
-                            return None
-                    except gdb.error:
-                        # Type lookup failed, just use string comparison:
-                        if targ.tag != defarg:
-                            return None
-                    # All subsequent args must have defaults:
-                    require_defaulted = True
-                elif require_defaulted:
-                    return None
-                else:
-                    # Recursively apply recognizers to the template argument
-                    # and add it to the arguments that will be displayed:
-                    displayed_args.append(self._recognize_subtype(targ))
-
-            # This assumes no class templates in the nested-name-specifier:
-            template_name = type_obj.tag[0:type_obj.tag.find('<')]
-            template_name = strip_inline_namespaces(template_name)
-
-            return template_name + '<' + ', '.join(displayed_args) + '>'
-
-        def _recognize_subtype(self, type_obj):
-            """Convert a gdb.Type to a string by applying recognizers,
-            or if that fails then simply converting to a string."""
-
-            if type_obj.code == gdb.TYPE_CODE_PTR:
-                return self._recognize_subtype(type_obj.target()) + '*'
-            if type_obj.code == gdb.TYPE_CODE_ARRAY:
-                type_str = self._recognize_subtype(type_obj.target())
-                if str(type_obj.strip_typedefs()).endswith('[]'):
-                    return type_str + '[]' # array of unknown bound
-                return "%s[%d]" % (type_str, type_obj.range()[1] + 1)
-            if type_obj.code == gdb.TYPE_CODE_REF:
-                return self._recognize_subtype(type_obj.target()) + '&'
-            if hasattr(gdb, 'TYPE_CODE_RVALUE_REF'):
-                if type_obj.code == gdb.TYPE_CODE_RVALUE_REF:
-                    return self._recognize_subtype(type_obj.target()) + '&&'
-
-            type_str = gdb.types.apply_type_recognizers(
-                    gdb.types.get_type_recognizers(), type_obj)
-            if type_str:
-                return type_str
-            return str(type_obj)
-
-    def instantiate(self):
-        "Return a recognizer object for this type printer."
-        return self._recognizer(self.name, self.defargs)
-
-def add_one_template_type_printer(obj, name, defargs):
-    r"""
-    Add a type printer for a class template with default template arguments.
-
-    Args:
-        name (str): The template-name of the class template.
-        defargs (dict int:string) The default template arguments.
-
-    Types in defargs can refer to the Nth template-argument using {N}
-    (with zero-based indices).
-
-    e.g. 'unordered_map' has these defargs:
-    { 2: 'std::hash<{0}>',
-      3: 'std::equal_to<{0}>',
-      4: 'std::allocator<std::pair<const {0}, {1}> >' }
-
-    """
-    printer = TemplateTypePrinter('std::'+name, defargs)
-    gdb.types.register_type_printer(obj, printer)
-
-    # Add type printer for same type in debug namespace:
-    printer = TemplateTypePrinter('std::__debug::'+name, defargs)
-    gdb.types.register_type_printer(obj, printer)
-
-    if _versioned_namespace:
-        # Add second type printer for same type in versioned namespace:
-        ns = 'std::' + _versioned_namespace
-        # PR 86112 Cannot use dict comprehension here:
-        defargs = dict((n, d.replace('std::', ns)) for (n,d) in defargs.items())
-        printer = TemplateTypePrinter(ns+name, defargs)
-        gdb.types.register_type_printer(obj, printer)
-
-class FilteringTypePrinter(object):
-    r"""
-    A type printer that uses typedef names for common template specializations.
-
-    Args:
-        match (str): The class template to recognize.
-        name (str): The typedef-name that will be used instead.
-
-    Checks if a specialization of the class template 'match' is the same type
-    as the typedef 'name', and prints it as 'name' instead.
-
-    e.g. if an instantiation of std::basic_istream<C, T> is the same type as
-    std::istream then print it as std::istream.
-    """
-
-    def __init__(self, match, name):
-        self.match = match
-        self.name = name
-        self.enabled = True
-
-    class _recognizer(object):
-        "The recognizer class for FilteringTypePrinter."
-
-        def __init__(self, match, name):
-            self.match = match
-            self.name = name
-            self.type_obj = None
-
-        def recognize(self, type_obj):
-            """
-            If type_obj starts with self.match and is the same type as
-            self.name then return self.name, otherwise None.
-            """
-            if type_obj.tag is None:
-                return None
-
-            if self.type_obj is None:
-                if not type_obj.tag.startswith(self.match):
-                    # Filter didn't match.
-                    return None
-                try:
-                    self.type_obj = gdb.lookup_type(self.name).strip_typedefs()
-                except:
-                    pass
-            if self.type_obj == type_obj:
-                return strip_inline_namespaces(self.name)
-            return None
-
-    def instantiate(self):
-        "Return a recognizer object for this type printer."
-        return self._recognizer(self.match, self.name)
-
-def add_one_type_printer(obj, match, name):
-    printer = FilteringTypePrinter('std::' + match, 'std::' + name)
-    gdb.types.register_type_printer(obj, printer)
-    if _versioned_namespace:
-        ns = 'std::' + _versioned_namespace
-        printer = FilteringTypePrinter(ns + match, ns + name)
-        gdb.types.register_type_printer(obj, printer)
-
-def register_type_printers(obj):
-    global _use_type_printing
-
-    if not _use_type_printing:
-        return
-
-    # Add type printers for typedefs std::string, std::wstring etc.
-    for ch in ('', 'w', 'u8', 'u16', 'u32'):
-        add_one_type_printer(obj, 'basic_string', ch + 'string')
-        add_one_type_printer(obj, '__cxx11::basic_string', ch + 'string')
-        # Typedefs for __cxx11::basic_string used to be in namespace __cxx11:
-        add_one_type_printer(obj, '__cxx11::basic_string',
-                             '__cxx11::' + ch + 'string')
-        add_one_type_printer(obj, 'basic_string_view', ch + 'string_view')
-
-    # Add type printers for typedefs std::istream, std::wistream etc.
-    for ch in ('', 'w'):
-        for x in ('ios', 'streambuf', 'istream', 'ostream', 'iostream',
-                  'filebuf', 'ifstream', 'ofstream', 'fstream'):
-            add_one_type_printer(obj, 'basic_' + x, ch + x)
-        for x in ('stringbuf', 'istringstream', 'ostringstream',
-                  'stringstream'):
-            add_one_type_printer(obj, 'basic_' + x, ch + x)
-            # <sstream> types are in __cxx11 namespace, but typedefs aren't:
-            add_one_type_printer(obj, '__cxx11::basic_' + x, ch + x)
-
-    # Add type printers for typedefs regex, wregex, cmatch, wcmatch etc.
-    for abi in ('', '__cxx11::'):
-        for ch in ('', 'w'):
-            add_one_type_printer(obj, abi + 'basic_regex', abi + ch + 'regex')
-        for ch in ('c', 's', 'wc', 'ws'):
-            add_one_type_printer(obj, abi + 'match_results', abi + ch + 'match')
-            for x in ('sub_match', 'regex_iterator', 'regex_token_iterator'):
-                add_one_type_printer(obj, abi + x, abi + ch + x)
-
-    # Note that we can't have a printer for std::wstreampos, because
-    # it is the same type as std::streampos.
-    add_one_type_printer(obj, 'fpos', 'streampos')
-
-    # Add type printers for <chrono> typedefs.
-    for dur in ('nanoseconds', 'microseconds', 'milliseconds',
-                'seconds', 'minutes', 'hours'):
-        add_one_type_printer(obj, 'duration', dur)
-
-    # Add type printers for <random> typedefs.
-    add_one_type_printer(obj, 'linear_congruential_engine', 'minstd_rand0')
-    add_one_type_printer(obj, 'linear_congruential_engine', 'minstd_rand')
-    add_one_type_printer(obj, 'mersenne_twister_engine', 'mt19937')
-    add_one_type_printer(obj, 'mersenne_twister_engine', 'mt19937_64')
-    add_one_type_printer(obj, 'subtract_with_carry_engine', 'ranlux24_base')
-    add_one_type_printer(obj, 'subtract_with_carry_engine', 'ranlux48_base')
-    add_one_type_printer(obj, 'discard_block_engine', 'ranlux24')
-    add_one_type_printer(obj, 'discard_block_engine', 'ranlux48')
-    add_one_type_printer(obj, 'shuffle_order_engine', 'knuth_b')
-
-    # Add type printers for experimental::basic_string_view typedefs.
-    ns = 'experimental::fundamentals_v1::'
-    for ch in ('', 'w', 'u8', 'u16', 'u32'):
-        add_one_type_printer(obj, ns + 'basic_string_view',
-                             ns + ch + 'string_view')
-
-    # Do not show defaulted template arguments in class templates.
-    add_one_template_type_printer(obj, 'unique_ptr',
-            { 1: 'std::default_delete<{0}>' })
-    add_one_template_type_printer(obj, 'deque', { 1: 'std::allocator<{0}>'})
-    add_one_template_type_printer(obj, 'forward_list', { 1: 'std::allocator<{0}>'})
-    add_one_template_type_printer(obj, 'list', { 1: 'std::allocator<{0}>'})
-    add_one_template_type_printer(obj, '__cxx11::list', { 1: 'std::allocator<{0}>'})
-    add_one_template_type_printer(obj, 'vector', { 1: 'std::allocator<{0}>'})
-    add_one_template_type_printer(obj, 'map',
-            { 2: 'std::less<{0}>',
-              3: 'std::allocator<std::pair<{0} const, {1}>>' })
-    add_one_template_type_printer(obj, 'multimap',
-            { 2: 'std::less<{0}>',
-              3: 'std::allocator<std::pair<{0} const, {1}>>' })
-    add_one_template_type_printer(obj, 'set',
-            { 1: 'std::less<{0}>', 2: 'std::allocator<{0}>' })
-    add_one_template_type_printer(obj, 'multiset',
-            { 1: 'std::less<{0}>', 2: 'std::allocator<{0}>' })
-    add_one_template_type_printer(obj, 'unordered_map',
-            { 2: 'std::hash<{0}>',
-              3: 'std::equal_to<{0}>',
-              4: 'std::allocator<std::pair<{0} const, {1}>>'})
-    add_one_template_type_printer(obj, 'unordered_multimap',
-            { 2: 'std::hash<{0}>',
-              3: 'std::equal_to<{0}>',
-              4: 'std::allocator<std::pair<{0} const, {1}>>'})
-    add_one_template_type_printer(obj, 'unordered_set',
-            { 1: 'std::hash<{0}>',
-              2: 'std::equal_to<{0}>',
-              3: 'std::allocator<{0}>'})
-    add_one_template_type_printer(obj, 'unordered_multiset',
-            { 1: 'std::hash<{0}>',
-              2: 'std::equal_to<{0}>',
-              3: 'std::allocator<{0}>'})
-
-def register_libstdcxx_printers (obj):
-    "Register libstdc++ pretty-printers with objfile Obj."
-
-    global _use_gdb_pp
-    global libstdcxx_printer
-
-    if _use_gdb_pp:
-        gdb.printing.register_pretty_printer(obj, libstdcxx_printer)
-    else:
-        if obj is None:
-            obj = gdb
-        obj.pretty_printers.append(libstdcxx_printer)
-
-    register_type_printers(obj)
-
-def build_libstdcxx_dictionary ():
-    global libstdcxx_printer
-
-    libstdcxx_printer = Printer("libstdc++-v6")
-
-    # libstdc++ objects requiring pretty-printing.
-    # In order from:
-    # http://gcc.gnu.org/onlinedocs/libstdc++/latest-doxygen/a01847.html
-    libstdcxx_printer.add_version('std::', 'basic_string', StdStringPrinter)
-    libstdcxx_printer.add_version('std::__cxx11::', 'basic_string', StdStringPrinter)
-    libstdcxx_printer.add_container('std::', 'bitset', StdBitsetPrinter)
-    libstdcxx_printer.add_container('std::', 'deque', StdDequePrinter)
-    libstdcxx_printer.add_container('std::', 'list', StdListPrinter)
-    libstdcxx_printer.add_container('std::__cxx11::', 'list', StdListPrinter)
-    libstdcxx_printer.add_container('std::', 'map', StdMapPrinter)
-    libstdcxx_printer.add_container('std::', 'multimap', StdMapPrinter)
-    libstdcxx_printer.add_container('std::', 'multiset', StdSetPrinter)
-    libstdcxx_printer.add_version('std::', 'pair', StdPairPrinter)
-    libstdcxx_printer.add_version('std::', 'priority_queue',
-                                  StdStackOrQueuePrinter)
-    libstdcxx_printer.add_version('std::', 'queue', StdStackOrQueuePrinter)
-    libstdcxx_printer.add_version('std::', 'tuple', StdTuplePrinter)
-    libstdcxx_printer.add_container('std::', 'set', StdSetPrinter)
-    libstdcxx_printer.add_version('std::', 'stack', StdStackOrQueuePrinter)
-    libstdcxx_printer.add_version('std::', 'unique_ptr', UniquePointerPrinter)
-    libstdcxx_printer.add_container('std::', 'vector', StdVectorPrinter)
-    # vector<bool>
-
-    if hasattr(gdb.Value, 'dynamic_type'):
-        libstdcxx_printer.add_version('std::', 'error_code',
-                                      StdErrorCodePrinter)
-        libstdcxx_printer.add_version('std::', 'error_condition',
-                                      StdErrorCodePrinter)
-
-    # Printer registrations for classes compiled with -D_GLIBCXX_DEBUG.
-    libstdcxx_printer.add('std::__debug::bitset', StdBitsetPrinter)
-    libstdcxx_printer.add('std::__debug::deque', StdDequePrinter)
-    libstdcxx_printer.add('std::__debug::list', StdListPrinter)
-    libstdcxx_printer.add('std::__debug::map', StdMapPrinter)
-    libstdcxx_printer.add('std::__debug::multimap', StdMapPrinter)
-    libstdcxx_printer.add('std::__debug::multiset', StdSetPrinter)
-    libstdcxx_printer.add('std::__debug::priority_queue',
-                          StdStackOrQueuePrinter)
-    libstdcxx_printer.add('std::__debug::queue', StdStackOrQueuePrinter)
-    libstdcxx_printer.add('std::__debug::set', StdSetPrinter)
-    libstdcxx_printer.add('std::__debug::stack', StdStackOrQueuePrinter)
-    libstdcxx_printer.add('std::__debug::unique_ptr', UniquePointerPrinter)
-    libstdcxx_printer.add('std::__debug::vector', StdVectorPrinter)
-
-    # These are the TR1 and C++11 printers.
-    # For array - the default GDB pretty-printer seems reasonable.
-    libstdcxx_printer.add_version('std::', 'shared_ptr', SharedPointerPrinter)
-    libstdcxx_printer.add_version('std::', 'weak_ptr', SharedPointerPrinter)
-    libstdcxx_printer.add_container('std::', 'unordered_map',
-                                    Tr1UnorderedMapPrinter)
-    libstdcxx_printer.add_container('std::', 'unordered_set',
-                                    Tr1UnorderedSetPrinter)
-    libstdcxx_printer.add_container('std::', 'unordered_multimap',
-                                    Tr1UnorderedMapPrinter)
-    libstdcxx_printer.add_container('std::', 'unordered_multiset',
-                                    Tr1UnorderedSetPrinter)
-    libstdcxx_printer.add_container('std::', 'forward_list',
-                                    StdForwardListPrinter)
-
-    libstdcxx_printer.add_version('std::tr1::', 'shared_ptr', SharedPointerPrinter)
-    libstdcxx_printer.add_version('std::tr1::', 'weak_ptr', SharedPointerPrinter)
-    libstdcxx_printer.add_version('std::tr1::', 'unordered_map',
-                                  Tr1UnorderedMapPrinter)
-    libstdcxx_printer.add_version('std::tr1::', 'unordered_set',
-                                  Tr1UnorderedSetPrinter)
-    libstdcxx_printer.add_version('std::tr1::', 'unordered_multimap',
-                                  Tr1UnorderedMapPrinter)
-    libstdcxx_printer.add_version('std::tr1::', 'unordered_multiset',
-                                  Tr1UnorderedSetPrinter)
-
-    libstdcxx_printer.add_version('std::', 'initializer_list',
-                                  StdInitializerListPrinter)
-    libstdcxx_printer.add_version('std::', 'atomic', StdAtomicPrinter)
-
-    # std::regex components
-    libstdcxx_printer.add_version('std::__detail::', '_State',
-                                  StdRegexStatePrinter)
-
-    # These are the C++11 printer registrations for -D_GLIBCXX_DEBUG cases.
-    # The tr1 namespace containers do not have any debug equivalents,
-    # so do not register printers for them.
-    libstdcxx_printer.add('std::__debug::unordered_map',
-                          Tr1UnorderedMapPrinter)
-    libstdcxx_printer.add('std::__debug::unordered_set',
-                          Tr1UnorderedSetPrinter)
-    libstdcxx_printer.add('std::__debug::unordered_multimap',
-                          Tr1UnorderedMapPrinter)
-    libstdcxx_printer.add('std::__debug::unordered_multiset',
-                          Tr1UnorderedSetPrinter)
-    libstdcxx_printer.add('std::__debug::forward_list',
-                          StdForwardListPrinter)
-
-    # Library Fundamentals TS components
-    libstdcxx_printer.add_version('std::experimental::fundamentals_v1::',
-                                  'any', StdExpAnyPrinter)
-    libstdcxx_printer.add_version('std::experimental::fundamentals_v1::',
-                                  'optional', StdExpOptionalPrinter)
-    libstdcxx_printer.add_version('std::experimental::fundamentals_v1::',
-                                  'basic_string_view', StdExpStringViewPrinter)
-    # Filesystem TS components
-    libstdcxx_printer.add_version('std::experimental::filesystem::v1::',
-                                  'path', StdExpPathPrinter)
-    libstdcxx_printer.add_version('std::experimental::filesystem::v1::__cxx11::',
-                                  'path', StdExpPathPrinter)
-    libstdcxx_printer.add_version('std::filesystem::',
-                                  'path', StdPathPrinter)
-    libstdcxx_printer.add_version('std::filesystem::__cxx11::',
-                                  'path', StdPathPrinter)
-
-    # C++17 components
-    libstdcxx_printer.add_version('std::',
-                                  'any', StdExpAnyPrinter)
-    libstdcxx_printer.add_version('std::',
-                                  'optional', StdExpOptionalPrinter)
-    libstdcxx_printer.add_version('std::',
-                                  'basic_string_view', StdExpStringViewPrinter)
-    libstdcxx_printer.add_version('std::',
-                                  'variant', StdVariantPrinter)
-    libstdcxx_printer.add_version('std::',
-                                  '_Node_handle', StdNodeHandlePrinter)
-
-    # C++20 components
-    libstdcxx_printer.add_version('std::', 'partial_ordering', StdCmpCatPrinter)
-    libstdcxx_printer.add_version('std::', 'weak_ordering', StdCmpCatPrinter)
-    libstdcxx_printer.add_version('std::', 'strong_ordering', StdCmpCatPrinter)
-    libstdcxx_printer.add_version('std::', 'span', StdSpanPrinter)
-
-    # Extensions.
-    libstdcxx_printer.add_version('__gnu_cxx::', 'slist', StdSlistPrinter)
-
-    if True:
-        # These shouldn't be necessary, if GDB "print *i" worked.
-        # But it often doesn't, so here they are.
-        libstdcxx_printer.add_container('std::', '_List_iterator',
-                                        StdListIteratorPrinter)
-        libstdcxx_printer.add_container('std::', '_List_const_iterator',
-                                        StdListIteratorPrinter)
-        libstdcxx_printer.add_version('std::', '_Rb_tree_iterator',
-                                      StdRbtreeIteratorPrinter)
-        libstdcxx_printer.add_version('std::', '_Rb_tree_const_iterator',
-                                      StdRbtreeIteratorPrinter)
-        libstdcxx_printer.add_container('std::', '_Deque_iterator',
-                                        StdDequeIteratorPrinter)
-        libstdcxx_printer.add_container('std::', '_Deque_const_iterator',
-                                        StdDequeIteratorPrinter)
-        libstdcxx_printer.add_version('__gnu_cxx::', '__normal_iterator',
-                                      StdVectorIteratorPrinter)
-        libstdcxx_printer.add_container('std::', '_Bit_iterator',
-                                      StdBitIteratorPrinter)
-        libstdcxx_printer.add_container('std::', '_Bit_const_iterator',
-                                      StdBitIteratorPrinter)
-        libstdcxx_printer.add_container('std::', '_Bit_reference',
-                                      StdBitReferencePrinter)
-        libstdcxx_printer.add_version('__gnu_cxx::', '_Slist_iterator',
-                                      StdSlistIteratorPrinter)
-        libstdcxx_printer.add_container('std::', '_Fwd_list_iterator',
-                                        StdFwdListIteratorPrinter)
-        libstdcxx_printer.add_container('std::', '_Fwd_list_const_iterator',
-                                        StdFwdListIteratorPrinter)
-
-        # Debug (compiled with -D_GLIBCXX_DEBUG) printer
-        # registrations.
-        libstdcxx_printer.add('__gnu_debug::_Safe_iterator',
-                              StdDebugIteratorPrinter)
-
-build_libstdcxx_dictionary ()
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             # Xmethods for libstdc++.
-
-# Copyright (C) 2014-2022 Free Software Foundation, Inc.
-
-# This program is free software; you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation; either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License
-# along with this program.  If not, see <http://www.gnu.org/licenses/>.
-
-import gdb
-import gdb.xmethod
-import re
-
-matcher_name_prefix = 'libstdc++::'
-
-def get_bool_type():
-    return gdb.lookup_type('bool')
-
-def get_std_size_type():
-    return gdb.lookup_type('std::size_t')
-
-class LibStdCxxXMethod(gdb.xmethod.XMethod):
-    def __init__(self, name, worker_class):
-        gdb.xmethod.XMethod.__init__(self, name)
-        self.worker_class = worker_class
-
-# Xmethods for std::array
-
-class ArrayWorkerBase(gdb.xmethod.XMethodWorker):
-    def __init__(self, val_type, size):
-        self._val_type = val_type
-        self._size = size
-
-    def null_value(self):
-        nullptr = gdb.parse_and_eval('(void *) 0')
-        return nullptr.cast(self._val_type.pointer()).dereference()
-
-class ArraySizeWorker(ArrayWorkerBase):
-    def __init__(self, val_type, size):
-        ArrayWorkerBase.__init__(self, val_type, size)
-
-    def get_arg_types(self):
-        return None
-
-    def get_result_type(self, obj):
-        return get_std_size_type()
-
-    def __call__(self, obj):
-        return self._size
-
-class ArrayEmptyWorker(ArrayWorkerBase):
-    def __init__(self, val_type, size):
-        ArrayWorkerBase.__init__(self, val_type, size)
-
-    def get_arg_types(self):
-        return None
-
-    def get_result_type(self, obj):
-        return get_bool_type()
-
-    def __call__(self, obj):
-        return (int(self._size) == 0)
-
-class ArrayFrontWorker(ArrayWorkerBase):
-    def __init__(self, val_type, size):
-        ArrayWorkerBase.__init__(self, val_type, size)
-
-    def get_arg_types(self):
-        return None
-
-    def get_result_type(self, obj):
-        return self._val_type
-
-    def __call__(self, obj):
-        if int(self._size) > 0:
-            return obj['_M_elems'][0]
-        else:
-            return self.null_value()
-
-class ArrayBackWorker(ArrayWorkerBase):
-    def __init__(self, val_type, size):
-        ArrayWorkerBase.__init__(self, val_type, size)
-
-    def get_arg_types(self):
-        return None
-
-    def get_result_type(self, obj):
-        return self._val_type
-
-    def __call__(self, obj):
-        if int(self._size) > 0:
-            return obj['_M_elems'][self._size - 1]
-        else:
-            return self.null_value()
-
-class ArrayAtWorker(ArrayWorkerBase):
-    def __init__(self, val_type, size):
-        ArrayWorkerBase.__init__(self, val_type, size)
-
-    def get_arg_types(self):
-        return get_std_size_type()
-
-    def get_result_type(self, obj, index):
-        return self._val_type
-
-    def __call__(self, obj, index):
-        if int(index) >= int(self._size):
-            raise IndexError('Array index "%d" should not be >= %d.' %
-                             ((int(index), self._size)))
-        return obj['_M_elems'][index]
-
-class ArraySubscriptWorker(ArrayWorkerBase):
-    def __init__(self, val_type, size):
-        ArrayWorkerBase.__init__(self, val_type, size)
-
-    def get_arg_types(self):
-        return get_std_size_type()
-
-    def get_result_type(self, obj, index):
-        return self._val_type
-
-    def __call__(self, obj, index):
-        if int(self._size) > 0:
-            return obj['_M_elems'][index]
-        else:
-            return self.null_value()
-
-class ArrayMethodsMatcher(gdb.xmethod.XMethodMatcher):
-    def __init__(self):
-        gdb.xmethod.XMethodMatcher.__init__(self,
-                                            matcher_name_prefix + 'array')
-        self._method_dict = {
-            'size': LibStdCxxXMethod('size', ArraySizeWorker),
-            'empty': LibStdCxxXMethod('empty', ArrayEmptyWorker),
-            'front': LibStdCxxXMethod('front', ArrayFrontWorker),
-            'back': LibStdCxxXMethod('back', ArrayBackWorker),
-            'at': LibStdCxxXMethod('at', ArrayAtWorker),
-            'operator[]': LibStdCxxXMethod('operator[]', ArraySubscriptWorker),
-        }
-        self.methods = [self._method_dict[m] for m in self._method_dict]
-
-    def match(self, class_type, method_name):
-        if not re.match('^std::(__\d+::)?array<.*>$', class_type.tag):
-            return None
-        method = self._method_dict.get(method_name)
-        if method is None or not method.enabled:
-            return None
-        try:
-            value_type = class_type.template_argument(0)
-            size = class_type.template_argument(1)
-        except:
-            return None
-        return method.worker_class(value_type, size)
-
-# Xmethods for std::deque
-
-class DequeWorkerBase(gdb.xmethod.XMethodWorker):
-    def __init__(self, val_type):
-        self._val_type = val_type
-        self._bufsize = 512 // val_type.sizeof or 1
-
-    def size(self, obj):
-        first_node = obj['_M_impl']['_M_start']['_M_node']
-        last_node = obj['_M_impl']['_M_finish']['_M_node']
-        cur = obj['_M_impl']['_M_finish']['_M_cur']
-        first = obj['_M_impl']['_M_finish']['_M_first']
-        return (last_node - first_node) * self._bufsize + (cur - first)
-
-    def index(self, obj, idx):
-        first_node = obj['_M_impl']['_M_start']['_M_node']
-        index_node = first_node + int(idx) // self._bufsize
-        return index_node[0][idx % self._bufsize]
-
-class DequeEmptyWorker(DequeWorkerBase):
-    def get_arg_types(self):
-        return None
-
-    def get_result_type(self, obj):
-        return get_bool_type()
-
-    def __call__(self, obj):
-        return (obj['_M_impl']['_M_start']['_M_cur'] ==
-                obj['_M_impl']['_M_finish']['_M_cur'])
-
-class DequeSizeWorker(DequeWorkerBase):
-    def get_arg_types(self):
-        return None
-
-    def get_result_type(self, obj):
-        return get_std_size_type()
-
-    def __call__(self, obj):
-        return self.size(obj)
-
-class DequeFrontWorker(DequeWorkerBase):
-    def get_arg_types(self):
-        return None
-
-    def get_result_type(self, obj):
-        return self._val_type
-
-    def __call__(self, obj):
-        return obj['_M_impl']['_M_start']['_M_cur'][0]
-
-class DequeBackWorker(DequeWorkerBase):
-    def get_arg_types(self):
-        return None
-
-    def get_result_type(self, obj):
-        return self._val_type
-
-    def __call__(self, obj):
-        if (obj['_M_impl']['_M_finish']['_M_cur'] ==
-            obj['_M_impl']['_M_finish']['_M_first']):
-            prev_node = obj['_M_impl']['_M_finish']['_M_node'] - 1
-            return prev_node[0][self._bufsize - 1]
-        else:
-            return obj['_M_impl']['_M_finish']['_M_cur'][-1]
-
-class DequeSubscriptWorker(DequeWorkerBase):
-    def get_arg_types(self):
-        return get_std_size_type()
-
-    def get_result_type(self, obj, subscript):
-        return self._val_type
-
-    def __call__(self, obj, subscript):
-        return self.index(obj, subscript)
-
-class DequeAtWorker(DequeWorkerBase):
-    def get_arg_types(self):
-        return get_std_size_type()
-
-    def get_result_type(self, obj, index):
-        return self._val_type
-
-    def __call__(self, obj, index):
-        deque_size = int(self.size(obj))
-        if int(index) >= deque_size:
-            raise IndexError('Deque index "%d" should not be >= %d.' %
-                             (int(index), deque_size))
-        else:
-           return self.index(obj, index)
-
-class DequeMethodsMatcher(gdb.xmethod.XMethodMatcher):
-    def __init__(self):
-        gdb.xmethod.XMethodMatcher.__init__(self,
-                                            matcher_name_prefix + 'deque')
-        self._method_dict = {
-            'empty': LibStdCxxXMethod('empty', DequeEmptyWorker),
-            'size': LibStdCxxXMethod('size', DequeSizeWorker),
-            'front': LibStdCxxXMethod('front', DequeFrontWorker),
-            'back': LibStdCxxXMethod('back', DequeBackWorker),
-            'operator[]': LibStdCxxXMethod('operator[]', DequeSubscriptWorker),
-            'at': LibStdCxxXMethod('at', DequeAtWorker)
-        }
-        self.methods = [self._method_dict[m] for m in self._method_dict]
-
-    def match(self, class_type, method_name):
-        if not re.match('^std::(__\d+::)?deque<.*>$', class_type.tag):
-            return None
-        method = self._method_dict.get(method_name)
-        if method is None or not method.enabled:
-            return None
-        return method.worker_class(class_type.template_argument(0))
-
-# Xmethods for std::forward_list
-
-class ForwardListWorkerBase(gdb.xmethod.XMethodMatcher):
-    def __init__(self, val_type, node_type):
-        self._val_type = val_type
-        self._node_type = node_type
-
-    def get_arg_types(self):
-        return None
-
-class ForwardListEmptyWorker(ForwardListWorkerBase):
-    def get_result_type(self, obj):
-        return get_bool_type()
-
-    def __call__(self, obj):
-        return obj['_M_impl']['_M_head']['_M_next'] == 0
-
-class ForwardListFrontWorker(ForwardListWorkerBase):
-    def get_result_type(self, obj):
-        return self._val_type
-
-    def __call__(self, obj):
-        node = obj['_M_impl']['_M_head']['_M_next'].cast(self._node_type)
-        val_address = node['_M_storage']['_M_storage'].address
-        return val_address.cast(self._val_type.pointer()).dereference()
-
-class ForwardListMethodsMatcher(gdb.xmethod.XMethodMatcher):
-    def __init__(self):
-        matcher_name = matcher_name_prefix + 'forward_list'
-        gdb.xmethod.XMethodMatcher.__init__(self, matcher_name)
-        self._method_dict = {
-            'empty': LibStdCxxXMethod('empty', ForwardListEmptyWorker),
-            'front': LibStdCxxXMethod('front', ForwardListFrontWorker)
-        }
-        self.methods = [self._method_dict[m] for m in self._method_dict]
-
-    def match(self, class_type, method_name):
-        if not re.match('^std::(__\d+::)?forward_list<.*>$', class_type.tag):
-            return None
-        method = self._method_dict.get(method_name)
-        if method is None or not method.enabled:
-            return None
-        val_type = class_type.template_argument(0)
-        node_type = gdb.lookup_type(str(class_type) + '::_Node').pointer()
-        return method.worker_class(val_type, node_type)
-
-# Xmethods for std::list
-
-class ListWorkerBase(gdb.xmethod.XMethodWorker):
-    def __init__(self, val_type, node_type):
-        self._val_type = val_type
-        self._node_type = node_type
-
-    def get_arg_types(self):
-        return None
-
-    def get_value_from_node(self, node):
-        node = node.dereference()
-        if node.type.fields()[1].name == '_M_data':
-            # C++03 implementation, node contains the value as a member
-            return node['_M_data']
-        # C++11 implementation, node stores value in __aligned_membuf
-        addr = node['_M_storage'].address
-        return addr.cast(self._val_type.pointer()).dereference()
-
-class ListEmptyWorker(ListWorkerBase):
-    def get_result_type(self, obj):
-        return get_bool_type()
-
-    def __call__(self, obj):
-        base_node = obj['_M_impl']['_M_node']
-        if base_node['_M_next'] == base_node.address:
-            return True
-        else:
-            return False
-
-class ListSizeWorker(ListWorkerBase):
-    def get_result_type(self, obj):
-        return get_std_size_type()
-
-    def __call__(self, obj):
-        begin_node = obj['_M_impl']['_M_node']['_M_next']
-        end_node = obj['_M_impl']['_M_node'].address
-        size = 0
-        while begin_node != end_node:
-            begin_node = begin_node['_M_next']
-            size += 1
-        return size
-
-class ListFrontWorker(ListWorkerBase):
-    def get_result_type(self, obj):
-        return self._val_type
-
-    def __call__(self, obj):
-        node = obj['_M_impl']['_M_node']['_M_next'].cast(self._node_type)
-        return self.get_value_from_node(node)
-
-class ListBackWorker(ListWorkerBase):
-    def get_result_type(self, obj):
-        return self._val_type
-
-    def __call__(self, obj):
-        prev_node = obj['_M_impl']['_M_node']['_M_prev'].cast(self._node_type)
-        return self.get_value_from_node(prev_node)
-
-class ListMethodsMatcher(gdb.xmethod.XMethodMatcher):
-    def __init__(self):
-        gdb.xmethod.XMethodMatcher.__init__(self,
-                                            matcher_name_prefix + 'list')
-        self._method_dict = {
-            'empty': LibStdCxxXMethod('empty', ListEmptyWorker),
-            'size': LibStdCxxXMethod('size', ListSizeWorker),
-            'front': LibStdCxxXMethod('front', ListFrontWorker),
-            'back': LibStdCxxXMethod('back', ListBackWorker)
-        }
-        self.methods = [self._method_dict[m] for m in self._method_dict]
-
-    def match(self, class_type, method_name):
-        if not re.match('^std::(__\d+::)?(__cxx11::)?list<.*>$', class_type.tag):
-            return None
-        method = self._method_dict.get(method_name)
-        if method is None or not method.enabled:
-            return None
-        val_type = class_type.template_argument(0)
-        node_type = gdb.lookup_type(str(class_type) + '::_Node').pointer()
-        return method.worker_class(val_type, node_type)
-
-# Xmethods for std::vector
-
-class VectorWorkerBase(gdb.xmethod.XMethodWorker):
-    def __init__(self, val_type):
-        self._val_type = val_type
-
-    def size(self, obj):
-        if self._val_type.code == gdb.TYPE_CODE_BOOL:
-            start = obj['_M_impl']['_M_start']['_M_p']
-            finish = obj['_M_impl']['_M_finish']['_M_p']
-            finish_offset = obj['_M_impl']['_M_finish']['_M_offset']
-            bit_size = start.dereference().type.sizeof * 8
-            return (finish - start) * bit_size + finish_offset
-        else:
-            return obj['_M_impl']['_M_finish'] - obj['_M_impl']['_M_start']
-
-    def get(self, obj, index):
-        if self._val_type.code == gdb.TYPE_CODE_BOOL:
-            start = obj['_M_impl']['_M_start']['_M_p']
-            bit_size = start.dereference().type.sizeof * 8
-            valp = start + index // bit_size
-            offset = index % bit_size
-            return (valp.dereference() & (1 << offset)) > 0
-        else:
-            return obj['_M_impl']['_M_start'][index]
-
-class VectorEmptyWorker(VectorWorkerBase):
-    def get_arg_types(self):
-        return None
-
-    def get_result_type(self, obj):
-        return get_bool_type()
-
-    def __call__(self, obj):
-        return int(self.size(obj)) == 0
-
-class VectorSizeWorker(VectorWorkerBase):
-    def get_arg_types(self):
-        return None
-
-    def get_result_type(self, obj):
-        return get_std_size_type()
-
-    def __call__(self, obj):
-        return self.size(obj)
-
-class VectorFrontWorker(VectorWorkerBase):
-    def get_arg_types(self):
-        return None
-
-    def get_result_type(self, obj):
-        return self._val_type
-
-    def __call__(self, obj):
-        return self.get(obj, 0)
-
-class VectorBackWorker(VectorWorkerBase):
-    def get_arg_types(self):
-        return None
-
-    def get_result_type(self, obj):
-        return self._val_type
-
-    def __call__(self, obj):
-        return self.get(obj, int(self.size(obj)) - 1)
-
-class VectorAtWorker(VectorWorkerBase):
-    def get_arg_types(self):
-        return get_std_size_type()
-
-    def get_result_type(self, obj, index):
-        return self._val_type
-
-    def __call__(self, obj, index):
-        size = int(self.size(obj))
-        if int(index) >= size:
-            raise IndexError('Vector index "%d" should not be >= %d.' %
-                             ((int(index), size)))
-        return self.get(obj, int(index))
-
-class VectorSubscriptWorker(VectorWorkerBase):
-    def get_arg_types(self):
-        return get_std_size_type()
-
-    def get_result_type(self, obj, subscript):
-        return self._val_type
-
-    def __call__(self, obj, subscript):
-        return self.get(obj, int(subscript))
-
-class VectorMethodsMatcher(gdb.xmethod.XMethodMatcher):
-    def __init__(self):
-        gdb.xmethod.XMethodMatcher.__init__(self,
-                                            matcher_name_prefix + 'vector')
-        self._method_dict = {
-            'size': LibStdCxxXMethod('size', VectorSizeWorker),
-            'empty': LibStdCxxXMethod('empty', VectorEmptyWorker),
-            'front': LibStdCxxXMethod('front', VectorFrontWorker),
-            'back': LibStdCxxXMethod('back', VectorBackWorker),
-            'at': LibStdCxxXMethod('at', VectorAtWorker),
-            'operator[]': LibStdCxxXMethod('operator[]',
-                                           VectorSubscriptWorker),
-        }
-        self.methods = [self._method_dict[m] for m in self._method_dict]
-
-    def match(self, class_type, method_name):
-        if not re.match('^std::(__\d+::)?vector<.*>$', class_type.tag):
-            return None
-        method = self._method_dict.get(method_name)
-        if method is None or not method.enabled:
-            return None
-        return method.worker_class(class_type.template_argument(0))
-
-# Xmethods for associative containers
-
-class AssociativeContainerWorkerBase(gdb.xmethod.XMethodWorker):
-    def __init__(self, unordered):
-        self._unordered = unordered
-
-    def node_count(self, obj):
-        if self._unordered:
-            return obj['_M_h']['_M_element_count']
-        else:
-            return obj['_M_t']['_M_impl']['_M_node_count']
-
-    def get_arg_types(self):
-        return None
-
-class AssociativeContainerEmptyWorker(AssociativeContainerWorkerBase):
-    def get_result_type(self, obj):
-        return get_bool_type()
-
-    def __call__(self, obj):
-        return int(self.node_count(obj)) == 0
-
-class AssociativeContainerSizeWorker(AssociativeContainerWorkerBase):
-    def get_result_type(self, obj):
-        return get_std_size_type()
-
-    def __call__(self, obj):
-        return self.node_count(obj)
-
-class AssociativeContainerMethodsMatcher(gdb.xmethod.XMethodMatcher):
-    def __init__(self, name):
-        gdb.xmethod.XMethodMatcher.__init__(self,
-                                            matcher_name_prefix + name)
-        self._name = name
-        self._method_dict = {
-            'size': LibStdCxxXMethod('size', AssociativeContainerSizeWorker),
-            'empty': LibStdCxxXMethod('empty',
-                                      AssociativeContainerEmptyWorker),
-        }
-        self.methods = [self._method_dict[m] for m in self._method_dict]
-
-    def match(self, class_type, method_name):
-        if not re.match('^std::(__\d+::)?%s<.*>$' % self._name, class_type.tag):
-            return None
-        method = self._method_dict.get(method_name)
-        if method is None or not method.enabled:
-            return None
-        unordered = 'unordered' in self._name
-        return method.worker_class(unordered)
-
-# Xmethods for std::unique_ptr
-
-class UniquePtrGetWorker(gdb.xmethod.XMethodWorker):
-    "Implements std::unique_ptr<T>::get() and std::unique_ptr<T>::operator->()"
-
-    def __init__(self, elem_type):
-        self._is_array = elem_type.code == gdb.TYPE_CODE_ARRAY
-        if self._is_array:
-            self._elem_type = elem_type.target()
-        else:
-            self._elem_type = elem_type
-
-    def get_arg_types(self):
-        return None
-
-    def get_result_type(self, obj):
-        return self._elem_type.pointer()
-
-    def _supports(self, method_name):
-        "operator-> is not supported for unique_ptr<T[]>"
-        return method_name == 'get' or not self._is_array
-
-    def __call__(self, obj):
-        impl_type = obj.dereference().type.fields()[0].type.tag
-        # Check for new implementations first:
-        if re.match('^std::(__\d+::)?__uniq_ptr_(data|impl)<.*>$', impl_type):
-            tuple_member = obj['_M_t']['_M_t']
-        elif re.match('^std::(__\d+::)?tuple<.*>$', impl_type):
-            tuple_member = obj['_M_t']
-        else:
-            return None
-        tuple_impl_type = tuple_member.type.fields()[0].type # _Tuple_impl
-        tuple_head_type = tuple_impl_type.fields()[1].type   # _Head_base
-        head_field = tuple_head_type.fields()[0]
-        if head_field.name == '_M_head_impl':
-            return tuple_member.cast(tuple_head_type)['_M_head_impl']
-        elif head_field.is_base_class:
-            return tuple_member.cast(head_field.type)
-        else:
-            return None
-
-class UniquePtrDerefWorker(UniquePtrGetWorker):
-    "Implements std::unique_ptr<T>::operator*()"
-
-    def __init__(self, elem_type):
-        UniquePtrGetWorker.__init__(self, elem_type)
-
-    def get_result_type(self, obj):
-        return self._elem_type
-
-    def _supports(self, method_name):
-        "operator* is not supported for unique_ptr<T[]>"
-        return not self._is_array
-
-    def __call__(self, obj):
-        return UniquePtrGetWorker.__call__(self, obj).dereference()
-
-class UniquePtrSubscriptWorker(UniquePtrGetWorker):
-    "Implements std::unique_ptr<T>::operator[](size_t)"
-
-    def __init__(self, elem_type):
-        UniquePtrGetWorker.__init__(self, elem_type)
-
-    def get_arg_types(self):
-        return get_std_size_type()
-
-    def get_result_type(self, obj, index):
-        return self._elem_type
-
-    def _supports(self, method_name):
-        "operator[] is only supported for unique_ptr<T[]>"
-        return self._is_array
-
-    def __call__(self, obj, index):
-        return UniquePtrGetWorker.__call__(self, obj)[index]
-
-class UniquePtrMethodsMatcher(gdb.xmethod.XMethodMatcher):
-    def __init__(self):
-        gdb.xmethod.XMethodMatcher.__init__(self,
-                                            matcher_name_prefix + 'unique_ptr')
-        self._method_dict = {
-            'get': LibStdCxxXMethod('get', UniquePtrGetWorker),
-            'operator->': LibStdCxxXMethod('operator->', UniquePtrGetWorker),
-            'operator*': LibStdCxxXMethod('operator*', UniquePtrDerefWorker),
-            'operator[]': LibStdCxxXMethod('operator[]', UniquePtrSubscriptWorker),
-        }
-        self.methods = [self._method_dict[m] for m in self._method_dict]
-
-    def match(self, class_type, method_name):
-        if not re.match('^std::(__\d+::)?unique_ptr<.*>$', class_type.tag):
-            return None
-        method = self._method_dict.get(method_name)
-        if method is None or not method.enabled:
-            return None
-        worker = method.worker_class(class_type.template_argument(0))
-        if worker._supports(method_name):
-            return worker
-        return None
-
-# Xmethods for std::shared_ptr
-
-class SharedPtrGetWorker(gdb.xmethod.XMethodWorker):
-    "Implements std::shared_ptr<T>::get() and std::shared_ptr<T>::operator->()"
-
-    def __init__(self, elem_type):
-        self._is_array = elem_type.code == gdb.TYPE_CODE_ARRAY
-        if self._is_array:
-            self._elem_type = elem_type.target()
-        else:
-            self._elem_type = elem_type
-
-    def get_arg_types(self):
-        return None
-
-    def get_result_type(self, obj):
-        return self._elem_type.pointer()
-
-    def _supports(self, method_name):
-        "operator-> is not supported for shared_ptr<T[]>"
-        return method_name == 'get' or not self._is_array
-
-    def __call__(self, obj):
-        return obj['_M_ptr']
-
-class SharedPtrDerefWorker(SharedPtrGetWorker):
-    "Implements std::shared_ptr<T>::operator*()"
-
-    def __init__(self, elem_type):
-        SharedPtrGetWorker.__init__(self, elem_type)
-
-    def get_result_type(self, obj):
-        return self._elem_type
-
-    def _supports(self, method_name):
-        "operator* is not supported for shared_ptr<T[]>"
-        return not self._is_array
-
-    def __call__(self, obj):
-        return SharedPtrGetWorker.__call__(self, obj).dereference()
-
-class SharedPtrSubscriptWorker(SharedPtrGetWorker):
-    "Implements std::shared_ptr<T>::operator[](size_t)"
-
-    def __init__(self, elem_type):
-        SharedPtrGetWorker.__init__(self, elem_type)
-
-    def get_arg_types(self):
-        return get_std_size_type()
-
-    def get_result_type(self, obj, index):
-        return self._elem_type
-
-    def _supports(self, method_name):
-        "operator[] is only supported for shared_ptr<T[]>"
-        return self._is_array
-
-    def __call__(self, obj, index):
-        # Check bounds if _elem_type is an array of known bound
-        m = re.match('.*\[(\d+)]$', str(self._elem_type))
-        if m and index >= int(m.group(1)):
-            raise IndexError('shared_ptr<%s> index "%d" should not be >= %d.' %
-                             (self._elem_type, int(index), int(m.group(1))))
-        return SharedPtrGetWorker.__call__(self, obj)[index]
-
-class SharedPtrUseCountWorker(gdb.xmethod.XMethodWorker):
-    "Implements std::shared_ptr<T>::use_count()"
-
-    def __init__(self, elem_type):
-        SharedPtrUseCountWorker.__init__(self, elem_type)
-
-    def get_arg_types(self):
-        return None
-
-    def get_result_type(self, obj):
-        return gdb.lookup_type('long')
-
-    def __call__(self, obj):
-        refcounts = obj['_M_refcount']['_M_pi']
-        return refcounts['_M_use_count'] if refcounts else 0
-
-class SharedPtrUniqueWorker(SharedPtrUseCountWorker):
-    "Implements std::shared_ptr<T>::unique()"
-
-    def __init__(self, elem_type):
-        SharedPtrUseCountWorker.__init__(self, elem_type)
-
-    def get_result_type(self, obj):
-        return gdb.lookup_type('bool')
-
-    def __call__(self, obj):
-        return SharedPtrUseCountWorker.__call__(self, obj) == 1
-
-class SharedPtrMethodsMatcher(gdb.xmethod.XMethodMatcher):
-    def __init__(self):
-        gdb.xmethod.XMethodMatcher.__init__(self,
-                                            matcher_name_prefix + 'shared_ptr')
-        self._method_dict = {
-            'get': LibStdCxxXMethod('get', SharedPtrGetWorker),
-            'operator->': LibStdCxxXMethod('operator->', SharedPtrGetWorker),
-            'operator*': LibStdCxxXMethod('operator*', SharedPtrDerefWorker),
-            'operator[]': LibStdCxxXMethod('operator[]', SharedPtrSubscriptWorker),
-            'use_count': LibStdCxxXMethod('use_count', SharedPtrUseCountWorker),
-            'unique': LibStdCxxXMethod('unique', SharedPtrUniqueWorker),
-        }
-        self.methods = [self._method_dict[m] for m in self._method_dict]
-
-    def match(self, class_type, method_name):
-        if not re.match('^std::(__\d+::)?shared_ptr<.*>$', class_type.tag):
-            return None
-        method = self._method_dict.get(method_name)
-        if method is None or not method.enabled:
-            return None
-        worker = method.worker_class(class_type.template_argument(0))
-        if worker._supports(method_name):
-            return worker
-        return None
-
-def register_libstdcxx_xmethods(locus):
-    gdb.xmethod.register_xmethod_matcher(locus, ArrayMethodsMatcher())
-    gdb.xmethod.register_xmethod_matcher(locus, ForwardListMethodsMatcher())
-    gdb.xmethod.register_xmethod_matcher(locus, DequeMethodsMatcher())
-    gdb.xmethod.register_xmethod_matcher(locus, ListMethodsMatcher())
-    gdb.xmethod.register_xmethod_matcher(locus, VectorMethodsMatcher())
-    gdb.xmethod.register_xmethod_matcher(
-        locus, AssociativeContainerMethodsMatcher('set'))
-    gdb.xmethod.register_xmethod_matcher(
-        locus, AssociativeContainerMethodsMatcher('map'))
-    gdb.xmethod.register_xmethod_matcher(
-        locus, AssociativeContainerMethodsMatcher('multiset'))
-    gdb.xmethod.register_xmethod_matcher(
-        locus, AssociativeContainerMethodsMatcher('multimap'))
-    gdb.xmethod.register_xmethod_matcher(
-        locus, AssociativeContainerMethodsMatcher('unordered_set'))
-    gdb.xmethod.register_xmethod_matcher(
-        locus, AssociativeContainerMethodsMatcher('unordered_map'))
-    gdb.xmethod.register_xmethod_matcher(
-        locus, AssociativeContainerMethodsMatcher('unordered_multiset'))
-    gdb.xmethod.register_xmethod_matcher(
-        locus, AssociativeContainerMethodsMatcher('unordered_multimap'))
-    gdb.xmethod.register_xmethod_matcher(locus, UniquePtrMethodsMatcher())
-    gdb.xmethod.register_xmethod_matcher(locus, SharedPtrMethodsMatcher())
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    Q   .   a
-   ..  R  Ë	auto-load                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       R   .   Q   ..  S  Ëusr                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             S   .   R   ..  T  Ëlib                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             T   .   S   ..  U  Ëi386-linux-gnu                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  U   .   T   ..  V  Ëlibstdc++.so.6.0.30-gdb.py                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      # -*- python -*-
-# Copyright (C) 2009-2022 Free Software Foundation, Inc.
-
-# This program is free software; you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation; either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License
-# along with this program.  If not, see <http://www.gnu.org/licenses/>.
-
-import sys
-import gdb
-import os
-import os.path
-
-pythondir = '/usr/share/gcc/python'
-libdir = '/usr/lib/i386-linux-gnu'
-
-# This file might be loaded when there is no current objfile.  This
-# can happen if the user loads it manually.  In this case we don't
-# update sys.path; instead we just hope the user managed to do that
-# beforehand.
-if gdb.current_objfile () is not None:
-    # Update module path.  We want to find the relative path from libdir
-    # to pythondir, and then we want to apply that relative path to the
-    # directory holding the objfile with which this file is associated.
-    # This preserves relocatability of the gcc tree.
-
-    # Do a simple normalization that removes duplicate separators.
-    pythondir = os.path.normpath (pythondir)
-    libdir = os.path.normpath (libdir)
-
-    prefix = os.path.commonprefix ([libdir, pythondir])
-    # In some bizarre configuration we might have found a match in the
-    # middle of a directory name.
-    if prefix[-1] != '/':
-        prefix = os.path.dirname (prefix) + '/'
-
-    # Strip off the prefix.
-    pythondir = pythondir[len (prefix):]
-    libdir = libdir[len (prefix):]
-
-    # Compute the ".."s needed to get from libdir to the prefix.
-    dotdots = ('..' + os.sep) * len (libdir.split (os.sep))
-
-    objfile = gdb.current_objfile ().filename
-    dir_ = os.path.join (os.path.dirname (objfile), dotdots, pythondir)
-
-    if not dir_ in sys.path:
-        sys.path.insert(0, dir_)
-
-# Call a function as a plain import would not execute body of the included file
-# on repeated reloads of this object file.
-from libstdcxx.v6 import register_libstdcxx_printers
-register_libstdcxx_printers(gdb.current_objfile())
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               W   .   a
-  Ù..                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          X   .   a
-   ..  Y  0 %debian-archive-bookworm-automatic.gpg   Z  8 .debian-archive-bookworm-security-automatic.gpg  [  , "debian-archive-bookworm-stable.gpg  \  0 %debian-archive-bullseye-automatic.gpg   ]  8 .debian-archive-bullseye-security-automatic.gpg  ^  , "debian-archive-bullseye-stable.gpg  _  $ debian-archive-keyring.gpg  `  ( debian-archive-removed-keys.gpg a  , #debian-archive-trixie-automatic.gpg b  4 ,debian-archive-trixie-security-automatic.gpgc   debian-archive-trixie-stable.gpg                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            ôcÀ– Ê[ì]8·<ÇeÄ˚∫$7
-√ÛY$Ù|ñ¿˜+ŒŸ3_ œ$$?∞ûŒìIs¨«‡f¶ãáf·‹T ?·Ñ∏È5*á‰ÅÙ≈éÁâœAπ'≤+ñΩÒ∫€,p]¡d¡<hZëw∂øÈ·P71ıc‰gõπ.ÙõÙ’kÜì%ó7sx
-ÔB4‚ï¯˚Ö~\9†ÄÇ¬BhUùçœá◊t˜LZî˚
-nˇ2ô[ΩøÕùó‹5ÄãΩ·-	ÑxÙ¢ãm„Ñò¬Kø®n@lRåºÀõ—¶lÜ_|szFÛâ{fÜÇ•~mam¿cs•¸…≤ˆ(Jˇ.Ó1 ≠ÒI	è˙”∫0‹_0û£«◊E?y¶®˚∑t"ÔãmV+ê¥:JﬂftËR¿UÖ…›Ë|c‡üé`r¿‘bÃ·á¨J|&¿KOö˜ K¯Ö./Òyß-?d2*KSÉ˝ˇ·‚ÿb∆»áh°Tüål{m^ÆW¥B˙ñ‘"ø‚Pmu#ßÅÔŸê€››$»-ê–2Î¥.µ/2â†Ñ⁄˚kÚ.F@Î∂~
-ı4ùéÏ,Üh	Ω∂võˇY´V)÷#'=Rm9g≈6@XêÕ‡æNväõhÈ*KˇúÄº∂Q;–‹∆ﬂˆ∫≠ñÓµ{ÅΩ–ûéΩ»+ím	ï3Sk¬ˆUƒÚã∞vÅ  âN
- 8!∏∏[b>´jÿw\E∑≈◊÷5	G¯cÀ–ÄÄÈvÒJPäHÈ ?Èº7"R ˘d  
-	∑≈◊÷5	G¯”1 ∑£%∑<˚∆N—ÅöÎ†—®áŸÙÌç(ƒ@’√“æçËÁ	ÒC¶X"È+ÿ§≈ëvÉá~W•z ŸüT¨3‚ú_ZË˚k´÷Æ–ùzn¬Ó w·ÃïóKûês´.(¢I¯c{/^C8O»…∞HÚ7Ò¥√ìzï◊Û$ßÑä›fV0o≈∆·ÂZê" ı¯«eiW!©cıæm@ÙŒ·B8i34(Sµïêï¨™S.^yáüa˝)›! \t≥Ú¿3≥6+˜‡KﬂÑlıñ|/{ˇƒ™•x^À¬æÁÆô<≥P#WìF¡E ÷£∫6å¿x⁄_	§Lƒ$-‘4Ìæ≥s]›™#  Ω^ItLS˝ê=ê£#„©a—.q≤÷>]ªı*6  ·ùø¬wÙ1åΩ?tøíR	À≤ãèNççµ†áÉ\@¢Œ4(ƒ8fl¡8ˇ,YûÂw√ï)Ó˝≥™¡¥L,’‘¬ÂIπËæå©Ï[vVùÚ˙ﬂ|1 LÚ)hÉÌì…‘≠WÄ	l ,8â•‘S‡zÇ^∫¯/	mw´∫LêœnêæPµ^O‡Ö,OIÒj>˝æ=«søúﬂçfó›Ká+õ}2≤OS ◊öº&UsΩâÄs8‹°Ê929úˆ–bÎú vêTâN
- 8!∏∏[b>´jÿw\E∑≈◊÷5	G¯cÀ–Ä˚˙ΩµAµ‹ï[Ÿ∫n€œ[±%%ƒ  
-	∑≈◊÷5	G¯¶Ÿ˛.†]Gí›dhy∞0cÖ¿…˚OoÖ®áèÂ.»áÁÒƒôéL—¸N˘ÛWM≤ÌÚªˆÂ»¶ó˛ä⁄õX¡œú™B °+2A¡B-0Ï™õ˙v5≥n+ØæTøŸ @∫ƒ?ÒX”t»1ÆG™‡1z8`§†un–pFõÿô6ÜyB&éÈıƒJõÿÉ¥~g◊ç)DÛæcì
-Aõ¿àäBrÏ!Ê ÖN&|Pg"πnÊ¥ÂÚô8î/oµföpˇWÑÁÂT—Ûmê‰U‚Ù,‡rì∆{Çvü‡ùªà◊z≥ıCÃ5∞5aŸ¢ÆL‰jQêäO¶ﬂ#Ó1®A¢åÂµ1∂ƒ¥˚¬˘Í}7'úV/≤ÿúlÊ~µ˝◊i*;é”&¿"®;Oî>øﬁ˛◊Û1œ
-ë6ÌA´VvÈπZ€,’Â-Ç?∞°®ÀY'ºñıs˙X…ú§a8∆‰‚„∞â¡ÛGÈ2;#ˆ ®¬©e¸ÇØ-3(_Ÿpõ.∆Ê¯Ô®ˇç%õr¶„w=ª¸üÒ⁄π
-K˛»8Ææ∫Ωm.õì±8B^çãeÌ∫„B‚aˆÃtΩ¢áπMÎXô¥TrTùÚP£ˇPqµ/¡π‚)Å.Èy	ÇÙnúÆu—ÍŒD„∏b∫ˇHo…Ç&âN
- 8!∏∏[b>´jÿw\E∑≈◊÷5	G¯cÀ–ÄåÇ=Ì™ÄAcûZŒçn§p  
-	∑≈◊÷5	G¯∫ç˛/¶Ò)Î^»r i0æù≥ØäÖ-Â–[^	l%!u»ñÁÕ“”â™K»¢p Ix>X•÷'Âw·Î%ãq∑ò§g‰◊¯ù÷∏∏¯#ﬁ1áÀézà&©ƒıj∂á<Éú='`ïêSgÛ…{(˙#j/ÕQµ`}ôΩ‚∑,˝ﬁt0Z¸£«ÃKiÂÆ∏}ºhájG¥H~ú7–¸FÂS‘êg%ûÓ˝Õ†v]÷–k‹l≈‹qR/äOHÚ4„iû‡¢pÀµ˜™ÉFn}˛]ÿ≠ ∫≠ΩM˚Éu	≥”/j£9àXπëo¿!“$~£;ÇÜC°:P7Õ‚ï˙ØíŸ<Ê¬$N∑Ô…w%bumâÙ…åDß»œÕR3|$∆˙•Ïß”≤`NÆ4Ø\d	õaÇuóÈÎhRéùG∞G{fµ®ö$ΩÙâv6ms0nZãE≥°p+ë™rK:Àb+B7j'AF˙JÚÆ„õUx+„/´‘.˛	ÃÊ]&Û:u·öO™[«µ˙V¶≥a'Œë§·l§Û‘r„îYö˝2ı≥£Mœâ‡[≤ÿ4òe|ø}R"¯Ì”Ö"N•WQ¯«
-ô≠tg~©”_!∞ÛãÆ$»4ªÜZœ„j∆ZY¢HÍ€ˇ3U¨}”	öÌO¶ûûâN
- 8!∏∏[b>´jÿw\E∑≈◊÷5	G¯cÀ–Ä0ôæ©f–a0SW¥Âˇ∞˝Ç  
-	∑≈◊÷5	G¯•ˇ[Á$WYm”G@˘-ì/∫öAËiˇ˝7y¬‡$Uf•jÅ2ï áñ¸îâ:˙æ8fJMöt’≠ËBHVô:"ºÛ§’ªˇayây„≥<·P–∞M#Œ±£«µk÷0√£F%õhZÅ4åâìL{«ùi8g˚áÃeº@Ë‹]	4.7Qcµ–w <¥ë„»Xu&˙˙ñwgó‹Ã°Ìp45Úûﬂz`#∞ñÖ≥b≠óÑ„ TŒãÆ9>fû≈X:eJ#n¯ù”N4t∞	)ï·]‚Ô2!ïRäÖ_ä∂æhéË¸”ï5∂á+Ø~0x∞ﬂ?1©‚∂yh 
-®Øß±6ÃZ˙5ÄP˜#≥C#ÚVıÀ.Ç}h,·BÛÍ8$ïÌÑBÏ€›éAÿ8*ãõ˝§D∆éò3µÄèÒ†≠!ì|4ÔµKÏ«ÜÓ*JÊ÷÷⁄—ö⁄maë¥ûñ≈3\⁄ùdvafw√®î:aYÈ∫ÎÂ§eÙ»0$¶l07f`πà§¢rØo {õ˝µáY à•‡˝{%Ÿö˛Î'U*e∞ŸÃ:± œ¨:≈ﬁé7@ …È√€bîÜªÀm¬y˘l©‹…∞Yäh©Õ+ëSoU'~]”/´˘q∞U1…u∆!»kZ‘Éó<∂—kê¶+]=ËÓ|Ìq÷BNè7[7∂8R
-ö1âN
- 8!∏∏[b>´jÿw\E∑≈◊÷5	G¯cÀ–Ä«Oj…È3≥RÛ?§YÏg∞p_  
-	∑≈◊÷5	G¯MÉ Œ¿'∫Q (è%ÊA"œy˝¡¸§y‡*Vå-◊í˜IË‹!ü˝lèxË·¸ Î@Ãπø5R–⁄ù0v≥ñ≤€Ã∏a_◊ç™-»J1ÎÚuˇ:`äuSùÑT≥…âzjD≠k¢Æ'Ï(|·›Tˇ¶˝˘ØÂ=≠∆ÜmLvπ28E›ËO„em±∫~* 1ÇU‹:≥>;Ò¨ZÚÿ0ÆF=Ø¯ïB|ˆÎj@ÿrÂ|\#Ä0π«WS¶WW’Rt@J˛˙ÉÖXÿΩÇ∂¡f6i5#vZW≤˚¿ﬂ<⁄g‘UûSãÅä∞/—πàdR–¨_/’±I ÷∑ÅyÎ˘„q Ê)”%ÅΩ°%GÑYwªÎFh…{·˛}1ìOòŸÿÎ-ùh21Çfr6†aƒ“§V´ËÃ‚D›Øzî4ëPÒ^å≠ö›9ê”ãC‡p™Í¡ÂOÌfW/øˇ}vºxÌ<	z(ª¸hÆL›≈-Õ†üú&°Î´ﬁ,õNJÉﬂ`∆ø"÷7ä!≠X∑Äÿ®zuÍ3:¿#…?∏q~0áπî;…NNÙi˝dj®⁄7i7^ï\]ò££∂™ÓëXÀ-¶5,ªÂ@OJ‚;!q bvΩMô–•˜5!úœﬂoc∫ÓºÆÓÀ,«K“òÌ”∏≥2Œò ™j¬–2.Y’«_À„_™Ud˛˘¶IÑöY™Ÿ'_¥IDebian Archive Automatic Signing Key (12/bookworm) <ftpmaster@debian.org>âT
- >!∏∏[b>´jÿw\E∑≈◊÷5	G¯cÀ–		ú 	
-	 Ä 
-	∑≈◊÷5	G¯ÎXˇZz¸‹œΩã}I∫Ãñ 2Ü◊¸∆xÄΩ√éñ‚JXâé®ÅÖÖ}_ÕÚÃ»BEEÛƒéB‰ˆ}ô=(ÁN7@ÅŒB∏Ø¢œ„ÅﬁiÃcΩ≥Û˚I$•∂;ÄwúñGÊ'Â¨¶t≤^˘ël◊ÚS¥Oñåx⁄éÛfgıeêJÄYoµ˜≠Â´é6eÏ#≤;ä(ÂL‡ﬂß° v!cÀ∆ÖOÂ ™p>Aï~_∆˙Œ7èÛ £ñ˘LÜÿüV∂†XÀÊÜÒƒL⁄ÚhR≥GAôæ€1[ß◊∞qÉ∑≥‡ËòÖVÂ«yLB˝πv†A:QBt€\n√çG”ŒÀØ≤T`‹‚ò∑÷∫ÔÕ<Ê\≈^Â¶¿3IâÒô
-WZXQw9‡3üOeFNtUÈ3„‰e‡ESÊrü≠1,»≤‰–ë∏ÀsòˇŒh)Q(øAçiŒss≤0/sUm6=IQì∂{0`ÄVUaá¨éòì4Q;4¡	=naXH2ΩﬂWU›R(Fe&∂¡ÙPqjÇ˛Å”¸5/Ü9√Ñ-E–°îFﬂöàu>˙Î¢}Ø¶H˜ì¬„‹Ìa\óñ∂o]Õ∆`'áÅ=Sè»X#ÉÖ3«≈'π1‡$‡—Æ⁄˘ÉdBÇ"ù∑≈±'VŸdk≠Æ†w÷Éœ¡å˛±h¿â3
- !âò> Å˝‡ÛÃñs§Ú{ç‘y6cÀ’, 
-	s§Ú{ç‘y6Ù˛?ÁHm^ﬁ-.™fîªíãÂ•ZÅILÔ3dR†aõlñÒ_<ÊD¢s∫Ÿ9ÂúwCE≠ZS~Kxb˝≠wT∂Ú˛÷ÀP15ŸG%W«Â¥j·§âö–ç5∂·›àª:U˝ÇúÀ{û‘7≤¬÷X†Us≈kÍ´∑πy¶k.VuËnŒ∂2¶ìv1gZ¬w;U-•íÕ´√$X	?Îï¥ÃKá˙ Œ{g⁄^ò¨≈0J»óv‚™Û9ûˇ˘Ó>°®ï"'Ñ`zÀò√Ä!*®é‡&õò
-ÙÅ˛Ñ√z ’È'€£§ 0+fp¸‰ª≠=¡f)ÍJZà·¯¡ÿ>b?ÊKI›HÆ—üˇAVz¸Âë 	∫e¿∑⁄D	∂„/%l€¢qı¡Óº>…#÷eÂä\∫ëZOµ–	¶A:Ÿ¡€1ã)YÙ)ı>˙9R†wãÓë«tL©*‰‚ﬂ˝ó"µñFQÛÄË≤îBãœ≥{≠`öºÔıûZw•œKj∂∫2k–øSh¯Ôﬁô¶é–›yl°nŒ◊Ê∫ÖÊY(}›È9d–º*6¯Ñy%ﬂPµ$cÓlkjäºa7ï Q `åÛ}X(}«ÉÀ⁄∂7b)∞ÿV“ÕÂDãNSLVÒv£˝HKﬂL∆à?ÍÑçê≥éÇ{{ì⁄´â3
- !´ê4^yD®»%LÛµÆ¿®cÀ‘! 
-	%LÛµÆ¿®ÌˇM¶yïj˚∂µÆ|hã@z˙˝3ëﬂ(_œ≤¬EÖß;π’x«ˇñ÷∏E{Ò9‘\Œé
-®-ú⁄êi˘D˘ã+ û⁄$ﬂ„?ŸìÜÇúv‹¸˝˝≥µÿ(rªóªØRi=`%SéŒ!nÇï|/º◊ZÆë1…S[ze†lur,ê#^J√∑]Jrõ‘áZµ	≈L@óa¨d>ADzÿ‘<`Í®©\››Ï ¸†˝ßÑ\¬NÙ]√Îrdô¡üAæ…Ò∆
-?f]'mî≤0‡–d2zÒj¨È≤ 6¨åÔ3˜„6(Äû"(s+≥"¥ÿ∞ç≥yiº`Í Ÿ/ˆ1}°Ü‰ÓfK™oËËí9œ„ó4œ_aÄ<yÔ∂èmÀ∫∑[Q≠eØë≥y≠äî¥@ÅÓçt—æsèËº∫ŸcP dztˇiÂ#ïUÉ¢yﬂ„=8Ç§ï∫ÖAkØ¿f–˛Xﬂ‚ƒ\Ú<çk€˘πØ+˜ÕÁ˚”˛«Œ»˜N€A¥ˇ™å%Îyë¯EÔ<∫Ev–‘¿ò/‘fRRó˘©˜Éª=eƒ,±≤ü≤Ûçÿû#l`tøi-ÜJãvCºÎRœãò®æ÷«L*œôBK8õÚ	®.o˛*·ïÎÈ–π¢)Ù;ƒàúËÅ Âô^µIh‡ÿ≠ƒ üYËâ3
- !¨SR/2iıÈÉ§ÑIJ≠\]cÀ‘â 
-	§ÑIJ≠\]Ãdˇ}ÍÃÍÒî¢≤ÎJ¶-7Ú™·Ë•b†Q4ÊTå]NTh©≥ËFñ(AAm“ˇçﬁ8ÄäÀE`f>¯òÊÚs`ö*Yﬁª+ÛëfKøÁ19‚‘‹¯∏ÀèÄLˇ⁄·≠°~ÚCæ⁄æﬂ÷Õ8˝⁄›o1À›k®~ˇ3^¿ëKÔ´äù„ˇÍxA,Óõúi”ÛÂ4Ü«_!†•◊2sLâÎgø?lKõöNUJ&Nñ|n›~•øD*ΩSµŒÎhm¸€ì7ªH3™t Y˝1_—SoA’;+ã √”g∆Jè¯ÿN#µKtä/—ôºY¶—I˘fê1ƒÕÓÎä_›∞ZeE8ß "ßUä≈≥˛œD@B{∞!*˘?5 ì“]◊Ëì sÓ˝u µÄÌÚÑÚâ&¸F∑B–ΩØ‚%Òò˘uïÅXÂt≥ T[°;ö√ëÍ¢˜œàΩôaƒ≠ÔY¸T=á™wØ∂G3ïE+ß¥b7`kÇ
-ÉvòÔÓ.âë√⁄≈;˝F!&è=¯àJ†(…#vO ß®¡\Èè¢^Yá{ìx‡Ì˚/0‡˛UQêK•„∏üUW≈ÛØ15®·aóuí«´ÏtëCcÜ∑‘›˙[òÄ í¥≤¶èOnÍziÀ˚~™≈ò∑#øïÉ—…à´⁄jΩudäµè≥â3
- !ÄÈvÒJPäHÈ ?Èº7"R ˘dcÀÿ£ 
-	º7"R ˘d;‘˛.⁄H¯PûïI>≠<3¬çJîy
-(Ñ÷ Èπ5u'ø7ﬂ˛ió*`ôBT¬ÂÌ¬@ØT[©¯ºô"õ[Ã√ƒπ,xÜ8ï´∑êGﬁO¢o∞ÑøJ¯#P‰_®tãr‡–häˇ∑5˝>n¡ÄK¥‚Ëç?Í
-^Mw3O.Q⁄\$4Æ‘ÎB	⁄íØ8 .SNøCb˜Ï≥Ç¢[Èû_Æ⁄†ÊI¿Isêª=&@‚NäjØ‚&P«}4(·G‘ËrNwV÷Ò´P¢Ç?$HcáWItÜéÉ(œqIÚñŸèL≥Cöﬁök\÷¥\& ƒ˘≠ÜDÍvÙ}~$X”qäûs‘…∆s'©jÆ&pàu
-—Hø2òèï-Éëøˆ>¢X IHoÎBVå§kîX
-çÀ7≠ö˜õônÛj5ŒöTÂ¡”RÅ¶l⁄7ˆ"ª~˝g)H*˛lÃ+JÆã‡ !ìØ¨Dl2P*w›°3≤69\>®íê/Ö‚qi"“ÈCﬁ3ñ⁄D:ä¨aÔÎ)}ÄX	†å`e"P≈|r÷Îg"õ~ò^∞m˙ûï»…Î◊3ã©ÌπÓòW=—Ä„—€!ÍÆy¯4$ı±<Û¿Yπ
-"Êwø°«ú@'Œ~◊;EK?u√ÖZCÿŒ†F˘ /.k"Ú_—åÎéÆòVBV™ »q«é!ÛÜâU
- ?!˚˙ΩµAµ‹ï[Ÿ∫n€œ[±%%ƒcÀÌ)!http://gpg.ganneff.de/policy.txt 
-	€œ[±%%ƒº·ˇz≤8Ú©1ùÃF&óßÊêÇ2ÕVè]?—	Ô6y$â—XIw◊_§öì1J•éüÛ=‡‚Ea•òÃIv –C∑k€gÿ5K◊mÖ;Z æûïï‚∑ﬁÓJÇ⁄lqø)Jö∂baÇR~;%ªÕ€WIL“HÅÑúnZ9|Íf_4â©∫‹ì¡˜1Átºn5¨∏ŸIÀ∞4‚Ï∫“ûm
-¡Âò®9Ô»Üô«£|øõHÇ/`ßΩ9eØÓc/∂p…£å¥ËÖˇ‹âœ¨©ËV„‡&;r≠•ì>ﬂê.P2<Ë ≥˝Å¬“ß∂’¸¨ªÙR 0˙I˝ÎBåéqÙ£y'∑^CRGÚ2~:?YüÊÀüJ :∞«0wt)q!{CR‘{5êµùÂ∆ò››#fá‡™√N(êª%˛C$ô¥Œ.®%’o˙ÄcsJ–¡Ã“ ôÀé´e-î˝7 )ya∆Ë;Y¨π?(˜Ÿv~∏˛ì«1ç˜s¯=vŒxÈ˛<§–™s%≥§s˛”∂42Õ	_ˇ©CÚí(HQÊ˝1™Áôd†":!“—Ø)öFô[#µµ“ŒÓ¸	GcπÀQ∂∞}t8c.‰ï]|õ—é%´T¿X_…Áì!/«Ã„)}ˇ#ïÒèP¸—˚c≤µ)˚UπcÀ– Â")Ó‘ÏÒ∫‚—yº‰›Q nã~á>á¥∑º°ªd, ≤o%W,˚(¯â#Î1{°√;∑√Î7∆ÙsgMGF≈L≈”DNøÎªÚeßr±ˇ` ÷πR`1qDid{r1OB‰ú%=~ ŒO˚§9õdõ—¸8E3y$©â∂34h˚ ÇNp◊"„“¯œ‰À9√uÒ«∫Aè˘ºjëÜôHÔ¿ıÅ[E%◊π˜% y		Í8óÍi•◊êN.gg•XäÑ4t	∏˙Xø≤⁄Öøf·Gíﬂ˛•q;P0b€fM@®„z¢®U9„ÿëwÅºƒî>ˆw?aê˜]´LæÕÇÜcq<ÕDˇ,r™‡˛ÔM¢‡ÌÊŸu∂^Éøk65Îo¡SÃ‚€®ÁIÅ*ÿìÑùmB(ác üo&√Çº˝4Õ⁄ø^ò˝Y,Ä®ØU{ΩvÙ¿H–∂«∫Ø`yHÆ§y˙]˘ FL'bôó”,-,]≠›NÒ|6$±|êˇÙ€ña‡t∑Ì «6QgôQÂºv/—Ì •s®e–äwy°≠yxW:‘€@ûprmclÖ…‚\LÖı=á\¡<Æò aQz∏Y∫K!i¶©†õˇÜÑûXG_ú)æŸùÄo ∑  âr
- &!∏∏[b>´jÿw\E∑≈◊÷5	G¯cÀ–		ú @	∑≈◊÷5	G¯¡t 
- !Lµê {GX£˜:yn–Á∏&C·1cÀ– 
-	n–Á∏&C·1·n «åÍÖ+§¶ ‰ú√ê•>¢BèÏBWœ≈XbùW2®G„1ÃaÁŸn'Õë%À»¶œum≤'kA˚ˆK8Ô¿ÍzÅ¥≥9$€’ÅŒ“5ﬁ˘t©æï·ØRZ˜:›áG+Ÿz*o£;uD≠πÔœp!µà8(c»8»ºò¨é»I%ƒ2°ÿôFÄ¯•À·F‘)˘+Â]+
-î»r»´ÕÒ2øvÎÙÇ≠l£ !–ÙJ≥zÇo˛êø
-W$¥¶+&k¡ì‚!P[.ˇÜEàSs∆À«}…´k¸q≥Fç‰+>∑êêHx6ûL¡
-ëA(ácf OB)\s≠:O°˝†àcÀ"'k5≥,æÒ»Ç1$ΩF˚∑÷Îﬁ¡sIòÎÅÚˆ”ba+yhbN±bc“≠K)v¶hÿ(/E¥±éK˜¬·=Pë/xXªjÏà,yÊ∑
-mà9˜h¶†#qQÃF€~BìC‡ûdâ°ßÍ«…Îx≠–ùw%ê4ÌÙ{ üÔ)€≠úJ‰Œ"cÍTç¸µ© (Øá‡u∏Å
-ïòöXÈÌ}§U	g‰ Ä»J6[b)Ä§dQâ˙c◊;ô?Ñ∫_‡ˇ$·b¨Ë.LH≥¸£ÀÅ~vÅL6ãëÍŸÉ~è“H£˚O ¨¸æ#ª•Uuı ’∏ÀbV7»'ö˝Wô»ÏÓ∂rΩISxÇ!ãÇÆ1¥E∆XÀºÀO+˝ìJõAAdI—ÈXGêö–ßE0P⁄À—˚Å\ƒ»Úñ –m§@qFËI¯è]fÄóï1$à1
-¿JV˘ƒÖ=T°Ç à’0∏z‹ºkZ@∏˝  ∞}fB#ã∫ï*‹Ca¢BG)ß˚€`~ı‰eØK^ÆQ¡√IÊè•ﬂ3ü´È{=ºbπè±çf∆/Ω°&ÛﬁqLƒ∑?Ï| ∂ôÙ´gª˙x·Áfü»VkZnH»Œ{ÅÒ?Ê,Åç B…MÇπ˘¿?_“L‰‰y`3UøÃÿ√+˚ ﬂÂYKGœ≥÷‡”Ï&À˚Å˛ŒWª(˛bò´rü?/#‚sÁfQØπ'ËM "üÊ≠÷/lÄ-+&ú/±ËÔ±Ë¬‚BöKËıp_4Œ5»[Ów‡^isK´]≠2ãËÌ+ä^œÌ!∞Ω4‘¨∏äyã™i≈åÇ‡¯B˚a´9›n~a”è3≥∆È‚2≠86œ@Q=R“Õf¡ﬂË≠94¸ÅŸ§T<ˇE,∫f´˚bD˛=-_∆‡´ÉõÈl¬ÏÍ][”ÖPO˚êOŸôTeÚçmÊ¸¡ÉCÅ±>∏íÏvÈc`UπµT€iRí( í.∏Bgûü86PvO¶ ∆®æÀ                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    ôcÀ–] º≥¶Öq$[Lo7ëRd¶å˙∫}~Öc_ê®ª=°ƒ•ó#Ã.âÄå¿ì˚£“ˇ,ªKbæºˇlø‡$µ‹·cù„0P¢·%Íõ?e¶¢VÑÏÃ:û‡˛†≈'…Ó´îS‘!Ë	¢Ø	Ñu“¶îÎi∏8:7î˝‚DVÛÛCs_%Æ¢ÇÌ.∂Ü;~\N’Ô¬ˇÄK›ºÿÿ~/∂Ç,8ÜP-jº≥”] ÿ÷ˇÕ'cA Ñù‘,¬T∏zupíY^.é˙K≠«ÎJÒnñà–ØDLõ£≤µ≈Ï@ÓM<ªt√)=ıﬂˆæÅyºÕ¶ﬂÀπ•®æ˝Øb"å§‘πÅOh˘Ñ‚	îNZ52Õa˙ª/ûôrd>“ÛNC‚qXìSí7Úôﬂ+˚èÖ∑'–‰hÙnTèÜ ª|úËH06¡9q·±Ì¶“∑lcø?,*§E¥îô´[yçehÂtS+/4ÿ—aM`—Óî¨3±˝Êπ9T0~‚[n√9ôÅÏ¢t¿v
-≥æüﬂŒ-◊ıN˙`>Á!füWã_íìrçÖ˛DÓûòü¿:/mËD·%ãÛ„Õ◊iı˚˜π–Õ|:„àºWÁk=ßÃ`‚≤G˜EN<us	au[ª™V=T‹˝çŒ∏	Ñ©	‚´Xπ
-Ó£”íU	¸Å  âN
- 8!´ê4^yD®»%LÛµÆ¿®cÀ–aÄÄÈvÒJPäHÈ ?Èº7"R ˘d  
-	%LÛµÆ¿®»∑ ù.º6öòiã¬àQ"?Xœ='J:#œ5‹l¡]˚dëÓémd7§è·]”}⁄üﬂé¬®öU“N m1%YQç.¸>+àz”SâJ;¢è…BN›≤ëàö∆ÎºûNƒ „TDL√Ë€Ãú¡V◊;f¡“ÀcÓ„3ß>‡ˇ&e◊vÕ◊]°C2¬^)oœmVö˛W€}ˆs6>®‡‰˚WD,/•¨ŸJ∂ûJ,©©Bœ™´≠»≈Óäscª®
-Á{C4Î`{8JU~´U´Aw‰ƒ±≠!K∑##‚=+40)ºÄEÛ–Xâ»©‘Gi◊Ô=p“ø≥îΩ≈
-åπúé,«çÍ¨ „—Åk®Xz•s2‹Øù1Yi}RƒâπÃ∞TMELÁ°5∏ sÖ%ûõ}≈î˜ßH},lëKÄˇÃô⁄’s˜{˙‡≠¨nEÿﬁãGrOÉ¿»7ÒÄ`ëÌˆêR%,CXw‡∫˙†p¢%§‡I\ˆ∫†ÛŸÛà“Ó1ÓXÖøÃaº°â5ÿ?>ßë©aX™”å RV°”h∫`≥‹@Nu˜L;Õd4Ω¶*Éªø/oXiÜŸ§ä\[My¢çÆ5•±uïä¯•-¿Ila∞?_˘Á;©7…hâã∑Û˘‹1‹ÍY∏n∞ã≥ÒP%ﬁ≈ŒüìÀôQS(›OEˇÎFX@—âN
- 8!´ê4^yD®»%LÛµÆ¿®cÀ–aÄ˚˙ΩµAµ‹ï[Ÿ∫n€œ[±%%ƒ  
-	%LÛµÆ¿®òúˇb·œ=KnyëøÇï÷é¥Ju{Í%f
-i>âNÆ≈"âﬂIåc∏ú%Ç∑¬Î¸ÊLªhÀcÈ†»ms–¢]/2ó•˙ﬁŒyƒè◊ 3·ùøOUˇ√ÅÆ}n·¬≠3ÂrjN⁄gÕHÀ˘Éå∑.;∂¡A’ÏP∑Î¶$¸ËÇR"’9ëÆq‡Ì|{mı¢kEó‚BßI≈Ï¥aÕÚà#¢*(:áU≥Œ]*R.6˘nªÕè5¢{uK7“€¿”oÂvªC¬ J|Wﬁ£∫xi=¨"ß⁄˙:tîòVè`˙ÆdÌêŸ<øKqÃÿüx3'∞˙Æ=K•é≠¨âEµÅn„2B Ôπ!ÀÅ8oΩhpDÄØ·Z¶íL4©⁄î‰Oì√nB˛ÆÅ€	ÿ"^Ûˇˇ’"ˆJe‹ı&NÊg™[π∑‡7}ìÆ°˘«Zñˆ∞$+,∂◊ÓzÒÚò*qFsYØÈÜúj,´µä∏µ.“ò¥e1{Î„ëf£–tî3hà>Zﬂáäë*‚};Z£&∂Fıµ9¸°r˙°i≤¬ãb§Q∆,Âæ•#8O-Œnë‡BÀ°)b0‚˘Øò€ùrl¿ÃÔ)W∑W«˝3Ì_öh◊≠ëdÈ¨An∏y+#CÚ¡ª’∆Ì0Â`PÎ
-L˜˘Ôo0≥ÓâÑ‹-	{“´·,[“8é[)?âN
- 8!´ê4^yD®»%LÛµÆ¿®cÀ–aÄåÇ=Ì™ÄAcûZŒçn§p  
-	%LÛµÆ¿®¢ó àÖq–'7·Í˜wd#æ
-KeZeñÅıG®Êƒ#⁄|∂π2éÆ≈—‰Ìmÿ¿8◊”„ﬁô÷sËGò≤®ßˇœÙ”ç&|F¢‰Zy4p¢≤øƒ‹w⁄üöZ◊|ÖzG∫…vPóíWöJ’´/∂L&ìØ°ûCK÷ùLÆi‰*›√?€3Hö∂ÊÚJL2RÖxBµ9Ω◊ÕÌ^”˜,<)Øoπ÷€çﬁ˙ïÒ^1˜?Y+Z§íÌ¥ä'CåÖÜ◊ı¥œl≈ÇN˚øºxEª±áH=oø‹v‰ÓëŒ˚ÍÄ∑6Z·∂"Å≈ÉÙ˙AüC;3„û∂1L[=àıe|>∑pùæäx¡™ÌBŒ á∞t-bP;¸m}h·Ü¿cΩÓûø;çf.ËÖ‰í‚´a∏%ë ˆaÿ¢K.Ï»fˆ#wˇÉˇAròV•ò¸E,≠§$t¶Ì4`ìº±˜oå8-|QüˇQ•87ó(≥U7‡ñdŸs⁄;º≥sO1qv⁄Bﬁb5“Ê?è‘_·ÀGmı»πa)üÔ∂	=!}Sü}SΩªı(u∞ÕÓ(ÇàÔ¥%2ïrzY¨ÏYs)Ÿ-e;C2®π˙Ï*¥–G|»ZÓ…·‚º&Poíz≈ì·QXlpûØ8ßR:©pì)ß∆Ë˙ƒÆâN
- 8!´ê4^yD®»%LÛµÆ¿®cÀ–aÄ0ôæ©f–a0SW¥Âˇ∞˝Ç  
-	%LÛµÆ¿®Ôq˛3+·ä˚ü—DÖÛó÷!%´€˙GÈ•ƒ£ªWÊÃâ‰»€ÿæö‹¸Í∆∑^M‹^Ûæ¨§¡˘P‘ÌËXÒêGº!´†¢."ûÿ S?ip#í	4@kêf+CËi≈1ä©=n”–Â®áqD«KÑ^°˘QO-õc<ëF=6HÏ⁄ëôBÏa4@Ö˛©©∂æº∆âTımO©ìÃ•iâ6Àt˘,ªjƒÀAÑ¶‹Ä±t˛d0èi´sï¨çußO—4´ıÅ“Úq÷÷?Ω]<ºôTÌ“+-ÆK√ZÑe·…j=A>CÄæ°T‡©@‚æ∂Ÿä7Çx3—œÌJñÛ£°ß ÚßÏí_¯ª»`◊'©‹qπ]≠⁄láµ%ﬁØV5∞Œ≈ºπµGØã‡îœ)¥C»ºöÈÜ™1‰”%∫#˜h)eŸ—◊Z_r8ì∞2H∫+t-≤*†+p∞ˆi*]H ~Sﬂi?/•KE–ÁgÌYH•‰¯ ∂ú~+˙ògªÂŒ’Æ6V˘ú‡1i≠–®Í≠"ä≠Áp%Am¢W¡ß!ä6®ø÷™®µ£‚Áˇ&≈(+F¸
-˜˘G
-ªby™jL$+¯:8õ=«_’>C.ﬂÙ`xØÉ¢ﬂõ|“
-êc‚D˚îYtùmÒ˘%^ﬂ2g0¨$˝Á’ﬁGâN
- 8!´ê4^yD®»%LÛµÆ¿®cÀ–aÄ«Oj…È3≥RÛ?§YÏg∞p_  
-	%LÛµÆ¿®&!ˇwœ©“∂˛nΩ H}]ª¡»8„9™Òp∂¢M;>HßÑï/mªΩz∑å±ıcR'õËÛû7w£>⁄"~¢[m‡Év„Ã'e˘.fL*rT˚Dde]2åÙQI!ıåÙÈhfL{˜¡¢r‡Ò⁄¨tÛ->î≈ºQ=É8üàÔ‚&¬_ÏÓ„çıö˚s'zxl†}9U”÷sì	˜™¥-yêµ%ÅƒNïúÛ˘Œ•˜t⁄JyZnCÂ îl™∂`ë ]˘lÚ—•)ê9(≠92‹55Ì
-…3QÏ ˚ˆ4ê¬≈èDÉyÔGÿ˝;ˆáÿüÖ±ﬂñ⁄¯ﬁQ∂Üyç:U?áÎz±j,ÎXGˇÇøÿ ˙aÏDG`‘Î ∂°AtgW≥Òl&∆Q=ÓOñÚ ∆éÒ¬¬úù®Rê+∞>D\(S7"°√~¿ΩXú‚-HÛÊE’ãà5k¨Yé!˝\w~5	Øù®WöE Pq%≈¯¯´¥QJAO=≥üDu¡bÀ¶c0Ä∆∑ëüŒ£$&ú÷ ZÄø›&y Ã•üÙf7°p(`t°≥≠µ¨8∆#ÛB¢$nVúôÚ·¯ﬁ≥Ù˘ÁeQQWh1”Ä('ò$ &@ΩB˘AG$HQSˆ73Xì¬(Éä{™M€ºè]∫o¥RDebian Security Archive Automatic Signing Key (12/bookworm) <ftpmaster@debian.org>âT
- >!´ê4^yD®»%LÛµÆ¿®cÀ–]		ú 	
-	 Ä 
-	%LÛµÆ¿®O‚ˇzmÇI∏πÔ¢wjã¯˙—ÂyÍ∂XbèpçÇGIæHØÍ¥¢)q©Vƒãê7˘»IÓ2ÄÜ`óbÒ»ï¸nnA†kô“¯kuÛBÅ[%≈ !æ~¬‡ú:
- D‚.9º{"]<ôÿÜè¿\V»°„béÛ6≥n»|ñeAÙ8¥RÍÛv_bEòMêÈ¸ÀhÄ<¯∆>å¢F0_Ì¡¶à!æÁÜ–¸†VÎj\úÜ7Ù„Vp
-◊~Æ¥ƒ]I#óﬂ°#’XÏœñyÅaÈMN+6√©pÕπ&UM^≤â	:oG(:x1  HeQ‘1éc4„ê∏‹±)Ò°©Ö5ÖX<j)(j/áùø 1 x˝∫q÷OA‡eLÒ˚¢Õ∑J…ß¬/	F∂òˇú#çÀïœõ§Ù)t3^ÔºN˜Â†˘ã'ñz>ã∫u^M|ê‡j¶å"YÜ9¢;˙	TÄÙ™0≤1‰^ÁôµÃîﬂózXœ»Î»I
-d±wIƒ1Ág›~„lÏZSG8ˇ·ãﬁZÍÖLÈ_ˇ4Ëàõ„˝œ≠(=}˘á6]ìî
