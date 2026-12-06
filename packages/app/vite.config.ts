@@ -58,7 +58,7 @@ export default defineConfig({
       basePath,
       appName: 'neuro!space',
       appDescription: 'Scientific Platform for Hybrid Cognitive Architectures',
-      maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
+      maximumFileSizeToCacheInBytes: 16 * 1024 * 1024,
     }),
   ],
   worker: {
